@@ -26,9 +26,14 @@ enum Paths {
     static let appAgent = home + "/Library/LaunchAgents/com.user.tresorli-app.plist"
 }
 
+/// Im Vorschau-Modus (--render) nie die CLI aufrufen: die Kindprozesse sähen das
+/// echte HOME (CFFIXED_USER_HOME gilt nur für die App) und würden echte Daten ändern.
+let renderMode = CommandLine.arguments.contains("--render")
+
 /// Führt `tresorli <args>` aus und liefert die Ausgabe.
 @discardableResult
 func runCLI(_ args: [String], includeStderr: Bool = true) -> (status: Int32, output: String) {
+    if renderMode { return (1, "") }
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/bin/zsh")
     p.arguments = [Paths.cli] + args
