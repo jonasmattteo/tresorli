@@ -1,32 +1,40 @@
 #!/bin/zsh
 # ============================================================================
-#  ssd-backup – verschlüsseltes, versioniertes Backup einer externen SSD
-#               nach pCloud (restic + rclone)
+#  Tresorli – Backup von Platten und Ordnern nach pCloud:
+#              verschlüsselt mit Ständen (restic) oder als lesbare Dateien (rclone)
 #
-#  ssd-backup help        zeigt alle Befehle
+#  tresorli help        zeigt alle Befehle
 # ============================================================================
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
-SSD_BACKUP_VERSION="1.1.0"              # wird von release.sh gesetzt
-UPDATE_REPO="jonasmattteo/ssd-backup"   # GitHub-Repo für Updates
+TRESORLI_VERSION="1.1.0"              # wird von release.sh gesetzt
+UPDATE_REPO="jonasmattteo/tresorli"   # GitHub-Repo für Updates
 
-CONF_DIR="$HOME/.config/ssd-backup"
+CONF_DIR="$HOME/.config/tresorli"
 SETTINGS="$CONF_DIR/settings.conf"
 SOURCES_DIR="$CONF_DIR/sources"         # eine Unterordner pro Quelle (Platte/Ordner)
 INCLUDE_FILE="$CONF_DIR/include.txt"    # nur noch für die Übernahme alter Einstellungen
 EXCLUDE_FILE="$CONF_DIR/exclude.txt"
-STATE_DIR="$HOME/Library/Application Support/ssd-backup"
+STATE_DIR="$HOME/Library/Application Support/tresorli"
 STATUS_FILE="$STATE_DIR/status"
-LOG_FILE="$HOME/Library/Logs/ssd-backup.log"
+LOG_FILE="$HOME/Library/Logs/tresorli.log"
 LOCK_DIR="$STATE_DIR/lock"
 STORAGE_FILE="$STATE_DIR/storage"       # letzte Messung des pCloud-Speichers (+ .json)
+MOUNT_DIR="$HOME/.tresorli-mount"       # hier hängt restic das Backup ein (Durchstöbern)
+VIEW_DIR="$HOME/Tresorli-Stände"        # Tagesordner mit Verweisen in den Mount
+
+# frühere Namen (bis Version 1.1 hieß das Projekt "ssd-backup")
+LEGACY_CONF="$HOME/.config/ssd-backup"
+LEGACY_STATE="$HOME/Library/Application Support/ssd-backup"
+LEGACY_LOG="$HOME/Library/Logs/ssd-backup.log"
 
 # Systemordner, die nie gesichert werden
 SYSTEM_EXCLUDES=(
   ".Spotlight-V100" ".Trashes" ".fseventsd" ".TemporaryItems"
   ".DocumentRevisions-V100" ".restic-cache" ".DS_Store"
-  "$HOME/restic-mount" "$HOME/Library/Caches" "$HOME/.Trash"
+  "$HOME/.tresorli-mount" "$HOME/Tresorli-Stände" "$HOME/restic-mount"
+  "$HOME/Library/Caches" "$HOME/.Trash"
 )
 # zusätzlich, wenn eine Quelle die ganze interne Platte ("/") ist
 ROOT_EXCLUDES=(/Volumes /System /dev /private/var/vm /private/var/folders /cores /Library/Caches)
@@ -34,14 +42,29 @@ ROOT_EXCLUDES=(/Volumes /System /dev /private/var/vm /private/var/folders /cores
 # ---------------------------------------------------------------------------
 #  Konfiguration (wird beim ersten Aufruf mit Standardwerten angelegt)
 # ---------------------------------------------------------------------------
+# Einstellungen und Zustand von "ssd-backup" übernehmen (einmalig, gefahrlos wiederholbar)
+migrate_legacy() {
+  [[ -d "$LEGACY_CONF" && ! -e "$CONF_DIR" ]] && mv "$LEGACY_CONF" "$CONF_DIR"
+  [[ -d "$LEGACY_STATE" && ! -e "$STATE_DIR" ]] && mv "$LEGACY_STATE" "$STATE_DIR"
+  if [[ -f "$LEGACY_LOG" ]]; then
+    mkdir -p "${LOG_FILE:h}"
+    if [[ -f "$LOG_FILE" ]]; then cat "$LEGACY_LOG" >> "$LOG_FILE" && rm -f "$LEGACY_LOG"
+    else mv "$LEGACY_LOG" "$LOG_FILE"; fi
+  fi
+  local oc="$HOME/Library/Caches/ssd-backup-restic" nc="$HOME/Library/Caches/tresorli-restic"
+  [[ -d "$oc" && ! -e "$nc" ]] && mv "$oc" "$nc"
+  return 0
+}
+
 ensure_config() {
+  migrate_legacy
   mkdir -p "$CONF_DIR" "$STATE_DIR" "${LOG_FILE:h}"
   [[ -f "$SETTINGS" ]] || cat > "$SETTINGS" <<'EOF'
-# Einstellungen für ssd-backup
+# Einstellungen für tresorli
 SSD_NAME="MeineSSD"              # Name unter /Volumes/
 RCLONE_REMOTE="pcloud"           # Name des rclone-Remotes
-REPO_PATH="Backups/SSD"          # Ordner in pCloud
-KEYCHAIN_SERVICE="restic-pcloud" # Schlüsselbund-Eintrag fürs Passwort
+REPO_PATH="Backups/Tresorli"     # Ordner in pCloud
+KEYCHAIN_SERVICE="tresorli"      # Schlüsselbund-Eintrag fürs Passwort
 
 MIN_HOURS_BETWEEN=20             # Mindestabstand zwischen automatischen Backups
 KEEP_DAILY=7                     # Aufbewahrung der Stände
@@ -55,11 +78,16 @@ NOTIFY_PROGRESS=1                # zusätzlich bei 25/50/75 % (0 = aus)
 RCLONE_CONNECTIONS=2             # gleichzeitige Uploads zu pCloud
 PASSWORD_COMMAND=""              # leer = macOS-Schlüsselbund verwenden
 
-# Zeitplan (nach Änderung: ssd-backup schedule apply)
-RUN_ON_MOUNT=1                   # beim Einstecken der SSD starten
+# Zeitplan (nach Änderung: tresorli schedule apply)
+RUN_ON_MOUNT=1                   # beim Einstecken einer Platte starten
 SCHEDULE="interval"              # interval | daily | none
 INTERVAL_HOURS=1                 # bei interval: alle X Stunden versuchen
 DAILY_TIME="03:00"               # bei daily: Uhrzeit
+
+# Verschlüsselung
+ENCRYPTION=1                     # 1 = verschlüsselt mit Ständen (restic), 0 = lesbare Dateien (rclone)
+PLAIN_PATH="Backups/Tresorli-Dateien"  # Ordner in pCloud für die lesbaren Dateien
+PLAIN_KEEP_DAYS=30               # lesbare Dateien: alte Versionen so viele Tage behalten
 
 # Speicher auf pCloud
 MAX_REPO_GB=0                    # Höchstgröße des Backups in GB (0 = kein Limit)
@@ -68,6 +96,7 @@ EOF
   # Standardwerte für Einstellungen, die in älteren settings.conf fehlen
   RUN_ON_MOUNT=1 SCHEDULE=interval INTERVAL_HOURS=1 DAILY_TIME="03:00"
   MAX_REPO_GB=0 MIN_FREE_GB=10
+  ENCRYPTION=1 PLAIN_PATH="Backups/Tresorli-Dateien" PLAIN_KEEP_DAYS=30
   source "$SETTINGS"
   export RESTIC_REPOSITORY="rclone:${RCLONE_REMOTE}:${REPO_PATH}"
   export RESTIC_PASSWORD_COMMAND="${PASSWORD_COMMAND:-security find-generic-password -a $USER -s $KEYCHAIN_SERVICE -w}"
@@ -75,7 +104,7 @@ EOF
 
   # Cache auf der ersten angesteckten externen Quelle statt intern – ist keine
   # angesteckt (z. B. beim Durchstöbern), einen Cache im Library-Ordner verwenden
-  export RESTIC_CACHE_DIR="$HOME/Library/Caches/ssd-backup-restic"
+  export RESTIC_CACHE_DIR="$HOME/Library/Caches/tresorli-restic"
   local id
   for id in $(source_ids); do
     load_source "$id" || continue
@@ -85,9 +114,9 @@ EOF
 
 # ---------------------------------------------------------------------------
 #  Quellen (Platten oder Ordner, die gesichert werden)
-#    ~/.config/ssd-backup/sources/<id>/source.conf   NAME, ROOT, TAG, ENABLED
+#    ~/.config/tresorli/sources/<id>/source.conf   NAME, ROOT, TAG, ENABLED
 #                                    /include.txt, /exclude.txt
-#    ~/Library/Application Support/ssd-backup/sources/<id>/   last_success, last_run(.json)
+#    ~/Library/Application Support/tresorli/sources/<id>/   last_success, last_run(.json)
 # ---------------------------------------------------------------------------
 source_ids() {
   local d
@@ -115,7 +144,7 @@ write_source() {  # write_source ID NAME ROOT TAG [ENABLED]
   local dir="$SOURCES_DIR/$1"
   mkdir -p "$dir"
   {
-    print "# Quelle für ssd-backup"
+    print "# Quelle für tresorli"
     print -r -- "NAME=$(dq "$2")"
     print -r -- "ROOT=$(dq "$3")"
     print -r -- "TAG=$(dq "$4")"
@@ -164,14 +193,14 @@ select_source() {
   local want=""
   if [[ "$1" == (-s|--source) ]]; then want=$2; fi
   local -a ids; ids=($(source_ids))
-  (( ${#ids} )) || { print "Noch keine Quelle eingerichtet – ssd-backup source add" >&2; return 1; }
+  (( ${#ids} )) || { print "Noch keine Quelle eingerichtet – tresorli source add" >&2; return 1; }
   if [[ -n "$want" ]]; then
     load_source "$want" || {
       local id; for id in $ids; do load_source "$id" && [[ "$SRC_NAME" == "$want" ]] && return 0; done
-      print "Unbekannte Quelle: $want  (ssd-backup sources)" >&2; return 1; }
+      print "Unbekannte Quelle: $want  (tresorli sources)" >&2; return 1; }
   else
     load_source "${ids[1]}"
-    (( ${#ids} > 1 )) && print "(Quelle: $SRC_NAME – andere mit -s ID wählen, siehe: ssd-backup sources)" >&2
+    (( ${#ids} > 1 )) && print "(Quelle: $SRC_NAME – andere mit -s ID wählen, siehe: tresorli sources)" >&2
   fi
   return 0
 }
@@ -182,7 +211,7 @@ cmd_source() {
   case $action in
     list|ls|"")
       local -a ids; ids=($(source_ids))
-      (( ${#ids} )) || { print "Noch keine Quelle eingerichtet – ssd-backup source add"; return; }
+      (( ${#ids} )) || { print "Noch keine Quelle eingerichtet – tresorli source add"; return; }
       local st
       for id in $ids; do
         load_source "$id"
@@ -214,11 +243,11 @@ cmd_source() {
       write_source "$id" "$name" "$dir" "$id"
       log "Quelle hinzugefügt: $name ($dir)"
       print "Quelle hinzugefügt: $name  ($dir, ID: $id)"
-      [[ "$dir" == "/" ]] && print "  Tipp: Mit 'ssd-backup include add -s $id' nur bestimmte Ordner sichern."
+      [[ "$dir" == "/" ]] && print "  Tipp: Mit 'tresorli include add -s $id' nur bestimmte Ordner sichern."
       [[ "$dir" != /Volumes/* ]] && print "  Hinweis: Für interne Ordner braucht /bin/zsh evtl. Festplattenvollzugriff (siehe README)."
       return 0 ;;
     remove|rm)
-      load_source "$1" || { print "Unbekannte Quelle: $1  (ssd-backup sources)" >&2; return 1; }
+      load_source "$1" || { print "Unbekannte Quelle: $1  (tresorli sources)" >&2; return 1; }
       rm -rf -- "$SOURCES_DIR/$SRC_ID" "$STATE_DIR/sources/$SRC_ID"
       log "Quelle entfernt: $SRC_NAME ($SRC_ROOT)"
       print "Quelle entfernt: $SRC_NAME. Bereits gesicherte Stände bleiben in pCloud erhalten."
@@ -229,7 +258,7 @@ cmd_source() {
       print "$SRC_NAME: $([[ $action == enable ]] && print aktiviert || print deaktiviert)" ;;
     rename)
       load_source "$1" || { print "Unbekannte Quelle: $1" >&2; return 1; }
-      [[ -n "$2" ]] || { print "Aufruf: ssd-backup source rename ID NEUER-NAME" >&2; return 1; }
+      [[ -n "$2" ]] || { print "Aufruf: tresorli source rename ID NEUER-NAME" >&2; return 1; }
       write_source "$SRC_ID" "$2" "$SRC_ROOT" "$SRC_TAG" "$SRC_ENABLED"
       print "Umbenannt: $2" ;;
     *) print "Unbekannt: $action  (list | add [PFAD] [NAME] | remove ID | enable ID | disable ID | rename ID NAME)"; return 1 ;;
@@ -246,7 +275,7 @@ restic() {
 #  Hilfsfunktionen
 # ---------------------------------------------------------------------------
 log()    { print -r -- "$(date '+%Y-%m-%d %H:%M:%S')  $*" >> "$LOG_FILE"; }
-notify() { (( ${NOTIFICATIONS:-1} )) || return 0; osascript -e "display notification \"$2\" with title \"SSD-Backup\" subtitle \"$1\"" 2>/dev/null; }
+notify() { (( ${NOTIFICATIONS:-1} )) || return 0; osascript -e "display notification \"$2\" with title \"Tresorli\" subtitle \"$1\"" 2>/dev/null; }
 now()    { date +%s; }
 
 stamp_age_days() {
@@ -311,7 +340,7 @@ read_list() {
 }
 
 # ---------------------------------------------------------------------------
-#  Ordner-Listen verwalten:  ssd-backup include|exclude add|remove|list
+#  Ordner-Listen verwalten:  tresorli include|exclude add|remove|list
 # ---------------------------------------------------------------------------
 pick_folders() {   # Finder-Dialog, liefert Pfade relativ zur Quelle
   src_present || { print "'$SRC_NAME' ist nicht verfügbar (nicht angesteckt?)." >&2; return 1; }
@@ -409,7 +438,7 @@ build_backup_args() {
 }
 
 # ---------------------------------------------------------------------------
-#  Backup ausführen:  ssd-backup run [--force]
+#  Backup ausführen:  tresorli run [--force]
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 #  Speicher auf pCloud
@@ -426,10 +455,12 @@ storage_refresh() {
   a=("${(@f)$(jq -r '.total//0, .used//0, .free//0' <<<"$about")}")
   [[ ${a[1]} == <-> && ${a[3]} == <-> ]] || return 1
   ST[total]=${a[1]} ST[used]=${a[2]} ST[free]=${a[3]} ST[checked]=$(now)
-  if [[ "$1" == --repo || -z "${ST[repo_base]}" ]]; then
-    sz=$(command rclone size "$RCLONE_REMOTE:$REPO_PATH" --json --fast-list 2>/dev/null) || return 1
-    ST[repo_base]=$(jq -r '.bytes//0' <<<"$sz") ST[used_base]=${ST[used]} ST[measured]=$(now)
+  local tp=$(target_path)
+  if [[ "$1" == --repo || -z "${ST[repo_base]}" || "${ST[path]}" != "$tp" ]]; then
+    sz=$(command rclone size "$RCLONE_REMOTE:$tp" --json --fast-list 2>/dev/null) || sz='{"bytes":0}'
+    ST[repo_base]=$(jq -r '.bytes//0' <<<"$sz") ST[used_base]=${ST[used]} ST[measured]=$(now) ST[path]=$tp
   fi
+  ST[encrypted]=${ENCRYPTION:-1}
   ST[repo]=$(( ST[repo_base] + ST[used] - ST[used_base] ))
   (( ST[repo] < 0 )) && ST[repo]=0
   ST[limit]=$(( ${MAX_REPO_GB:-0} * 1000000000 )) ST[reserve]=$(( ${MIN_FREE_GB:-0} * 1000000000 ))
@@ -467,7 +498,7 @@ cmd_storage() {
   if (( ST[limit] > 0 )); then
     print -r -- "Backup        $(hbytes ${ST[repo]}) von $(hbytes ${ST[limit]}) (Limit, $(( ST[repo] * 100 / ST[limit] )) %)"
   else
-    print -r -- "Backup        $(hbytes ${ST[repo]}) (kein Limit – ssd-backup set MAX_REPO_GB 500)"
+    print -r -- "Backup        $(hbytes ${ST[repo]}) (kein Limit – tresorli set MAX_REPO_GB 500)"
   fi
   (( ST[reserve] > 0 )) && print -r -- "Reserve       $(hbytes ${ST[reserve]}) bleiben im Konto frei"
   local m; m=$(storage_problem) && print -r -- "⚠︎ $m"
@@ -475,10 +506,178 @@ cmd_storage() {
   return 0
 }
 
+# ---------------------------------------------------------------------------
+#  Modus „lesbare Dateien“ (ENCRYPTION=0): rclone sync statt restic
+#    pCloud:<PLAIN_PATH>/<Quelle>/…                   aktueller Stand, normal lesbar
+#    pCloud:<PLAIN_PATH>/Versionen/<Datum>/<Quelle>/  an dem Tag ersetzte/gelöschte Dateien
+# ---------------------------------------------------------------------------
+target_path() { if (( ${ENCRYPTION:-1} )); then print -r -- "$REPO_PATH"; else print -r -- "$PLAIN_PATH"; fi; }
+target_label() { if (( ${ENCRYPTION:-1} )); then print -r -- "pCloud:$REPO_PATH"; else print -r -- "pCloud:$PLAIN_PATH (lesbar)"; fi; }
+plain_name() { local n=${SRC_NAME//\//-}; print -r -- "${n:-$SRC_ID}"; }
+
+# rclone-Filterdatei aus den Listen der Quelle (gleiche Bedeutung wie bei restic)
+build_plain_filter() {
+  PLAIN_FILTER="$STATE_DIR/filter-$SRC_ID.txt"
+  local p rel root=${SRC_ROOT%/} inc
+  inc=$(read_list "$SRC_INCLUDE")
+  {
+    print "# von tresorli erzeugt – wird bei jedem Backup neu geschrieben"
+    for p in "${SYSTEM_EXCLUDES[@]}"; do
+      if [[ $p == /* ]]; then              # absoluter Pfad: nur wenn er in der Quelle liegt
+        if [[ -z "$root" ]]; then rel=${p#/}
+        elif [[ $p == $root/* ]]; then rel=${p#$root/}
+        else continue; fi
+        print -r -- "- /$rel/**"
+      else
+        print -r -- "- $p"; print -r -- "- $p/**"
+      fi
+    done
+    if [[ "$SRC_ROOT" == "/" ]]; then
+      for p in "${ROOT_EXCLUDES[@]}"; do print -r -- "- $p/**"; done
+    fi
+    for p in "${(@f)$(read_list "$SRC_EXCLUDE")}"; do
+      [[ -z "$p" ]] && continue
+      if [[ "$p" == *[\*\?\[]* ]]; then print -r -- "- $p"
+      else print -r -- "- /$p/**"; print -r -- "- /$p"; fi
+    done
+    if [[ -n "$inc" ]]; then
+      for p in "${(@f)inc}"; do
+        [[ -n "$p" ]] || continue
+        if [[ -e "$root/$p" ]]; then print -r -- "+ /$p/**"; print -r -- "+ /$p"
+        else log "WARNUNG: Ordner aus include.txt fehlt in $SRC_NAME: $p"; fi
+      done
+      print -- "- **"
+    fi
+  } > "$PLAIN_FILTER"
+  # Liste gefüllt, aber nichts davon existiert → lieber abbrechen
+  [[ -n "$inc" ]] && ! grep -q '^+ ' "$PLAIN_FILTER" && return 1
+  return 0
+}
+
+# Eine Quelle als lesbare Dateien hochladen; Rückgabe wie do_backup (0, 3, 90, sonst Fehler)
+do_backup_plain() {
+  local line rc last_st=$(now) milestone=0 pct name=$(plain_name) day=$(date +%F)
+  local -a f=(0 0 0 0 0 0 0 0 0)
+  STORAGE_ABORT=""
+  S[phase]=backup; S[percent]=0; S[eta]=0; save_status
+  : > "$STATE_DIR/backup.err"
+  command rclone sync "$SRC_ROOT" "$RCLONE_REMOTE:$PLAIN_PATH/$name" \
+      --filter-from "$PLAIN_FILTER" --exclude-if-present .nobackup \
+      --backup-dir "$RCLONE_REMOTE:$PLAIN_PATH/Versionen/$day/$name" \
+      --skip-links --transfers ${RCLONE_CONNECTIONS:-2} --checkers 8 \
+      --use-json-log --log-level NOTICE --stats 2s --stats-log-level NOTICE 2>&1 |
+  while IFS= read -r line; do
+    case $line in
+      *'"stats":'*)
+        f=("${(@ps:\t:)$(jq -r '.stats | [(.bytes//0), (.totalBytes//0), (.transfers//0), (.totalTransfers//0),
+             (.checks//0), (.totalChecks//0), (.eta//0), (.elapsedTime//0|floor), (.errors//0)] | @tsv' <<<"$line" 2>/dev/null)}")
+        (( ${#f} >= 9 )) || continue
+        if (( f[2] > 0 )); then S[percent]=$(printf "%.1f" $(( f[1] * 100.0 / f[2] )))
+        elif (( f[6] > 0 )); then S[percent]=$(printf "%.1f" $(( f[5] * 100.0 / f[6] )))
+        fi
+        S[bytes_done]=${f[1]} S[total_bytes]=${f[2]} S[eta]=${f[7]} S[elapsed]=${f[8]}
+        S[files_done]=$(( f[3] + f[5] )) S[total_files]=$(( f[4] + f[6] ))
+        save_status
+        pct=${S[percent]%.*}
+        if (( NOTIFY_PROGRESS && pct >= milestone + 25 && pct < 100 && f[2] > 0 )); then
+          milestone=$(( pct / 25 * 25 ))
+          notify "${milestone} % fertig" "$(hbytes ${f[1]}) von $(hbytes ${f[2]}) – noch ca. $(hdur ${f[7]})"
+        fi
+        if [[ -z "$STORAGE_ABORT" ]] && (( $(now) - last_st >= ${STORAGE_CHECK_SECONDS:-120} )); then
+          last_st=$(now)
+          if storage_refresh && STORAGE_ABORT=$(storage_problem); then
+            log "SPEICHER: $STORAGE_ABORT – Backup wird angehalten"
+            pkill -INT -f "filter-from $PLAIN_FILTER" 2>/dev/null
+          else
+            STORAGE_ABORT=""
+          fi
+        fi ;;
+      *'"level":"error"'*)
+        print -r -- "$line" >> "$STATE_DIR/backup.err"
+        log "Fehler: $(jq -r '((.object // "") + " – " + (.msg // ""))' <<<"$line" 2>/dev/null)" ;;
+      *'"level":'*) ;;
+      *) [[ -n "$line" ]] && print -r -- "$line" >> "$LOG_FILE" ;;
+    esac
+  done
+  rc=${pipestatus[1]}
+  [[ -n "$STORAGE_ABORT" ]] && return 90
+  S[percent]=100; save_status
+  log "Fertig: $(hnum ${f[3]}) Dateien hochgeladen ($(hbytes ${f[1]})), $(hnum ${f[5]}) geprüft; Dauer $(hdur ${f[8]})"
+  (( rc == 0 )) && return 0
+  # einzelne Dateien nicht übertragbar, Rest ist durch → wie restic Exit 3
+  (( f[9] > 0 && f[4] + f[6] > 0 )) && return 3
+  return $rc
+}
+
+# Versionen-Ordner älter als PLAIN_KEEP_DAYS entfernen
+plain_cleanup() {
+  local cutoff d
+  cutoff=$(date -v-${PLAIN_KEEP_DAYS:-30}d +%F)
+  for d in ${(f)"$(command rclone lsf --dirs-only "$RCLONE_REMOTE:$PLAIN_PATH/Versionen" 2>/dev/null)"}; do
+    d=${d%/}
+    [[ $d == <->-<->-<-> && "$d" < "$cutoff" ]] || continue
+    log "Alte Versionen vom $d entfernen"
+    command rclone purge "$RCLONE_REMOTE:$PLAIN_PATH/Versionen/$d" >> "$LOG_FILE" 2>&1 \
+      || log "WARNUNG: Versionen/$d konnte nicht entfernt werden"
+  done
+  return 0
+}
+
+# Versionen-Tage im gleichen JSON-Format wie restic snapshots
+plain_snapshots_json() {
+  command rclone lsf --dirs-only "$RCLONE_REMOTE:$PLAIN_PATH/Versionen" 2>/dev/null | sed 's:/$::' \
+    | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' \
+    | jq -R -s 'split("\n") | map(select(length > 0)) | sort | reverse
+                | map({id: ("Versionen/" + .), short_id: ., time: (. + "T12:00:00Z"),
+                       tags: ["versionen"], hostname: "", paths: []})'
+}
+
+# lesbare Dateien ansehen: über pCloud Drive (falls installiert), sonst im Browser
+open_plain() {
+  local d="$HOME/pCloud Drive/$PLAIN_PATH"
+  if [[ -d "$d" ]]; then open "$d"; else open "https://my.pcloud.com/"; fi
+}
+
+# tresorli encryption on|off|status
+cmd_encryption() {
+  case ${1:-status} in
+    status)
+      if (( ENCRYPTION )); then print "Verschlüsselung: an – Stände in pCloud:$REPO_PATH (restic)"
+      else print "Verschlüsselung: aus – lesbare Dateien in pCloud:$PLAIN_PATH"; fi ;;
+    off)
+      cmd_set ENCRYPTION 0 || return 1
+      log "Verschlüsselung ausgeschaltet"
+      print "Verschlüsselung aus. Ab dem nächsten Backup werden die Dateien lesbar nach pCloud:$PLAIN_PATH kopiert."
+      print "Das verschlüsselte Backup in pCloud:$REPO_PATH bleibt bestehen." ;;
+    on)
+      if [[ -z "$PASSWORD_COMMAND" ]] && ! security find-generic-password -a "$USER" -s "$KEYCHAIN_SERVICE" >/dev/null 2>&1; then
+        if [[ ! -t 0 ]]; then
+          print -u2 "Für die Verschlüsselung braucht es einmalig ein Passwort. Im Terminal einrichten: tresorli encryption on"
+          return 10
+        fi
+        print "Wähle ein langes Passwort und speichere es ZUSÄTZLICH im Passwort-Manager."
+        print "Ohne dieses Passwort ist das Backup für immer unlesbar!"
+        security add-generic-password -a "$USER" -s "$KEYCHAIN_SERVICE" -w || return 1
+      fi
+      if ! restic cat config >/dev/null 2>&1; then
+        if [[ -n "$(command rclone lsf "$RCLONE_REMOTE:$REPO_PATH/config" 2>/dev/null)" ]]; then
+          print -u2 "Das verschlüsselte Backup in pCloud:$REPO_PATH lässt sich nicht öffnen (falsches Passwort? offline?)."
+          return 11
+        fi
+        print "Lege das verschlüsselte Backup an: pCloud:$REPO_PATH"
+        restic init >/dev/null || { print -u2 "Anlegen fehlgeschlagen (offline?)."; return 1; }
+      fi
+      cmd_set ENCRYPTION 1 || return 1
+      log "Verschlüsselung eingeschaltet"
+      print "Verschlüsselung an. Ab dem nächsten Backup wird verschlüsselt nach pCloud:$REPO_PATH gesichert." ;;
+    *) print -u2 "Aufruf: tresorli encryption on|off|status"; return 1 ;;
+  esac
+}
+
 fail() {
   log "FEHLER: $1"
   load_status; S[state]=error; S[message]="$1"; S[finished]=$(now); save_status
-  notify "Fehlgeschlagen" "$1 – Details: ssd-backup log"
+  notify "Fehlgeschlagen" "$1 – Details: tresorli log"
   exit 1
 }
 
@@ -650,7 +849,7 @@ cmd_run() {
       print "Keine der gewählten Quellen ist gerade verfügbar (nicht angesteckt oder deaktiviert)."
       exit 1
     fi
-    [[ -f "$STATE_DIR/needs_check" ]] || exit 0
+    [[ -f "$STATE_DIR/needs_check" ]] && (( ENCRYPTION )) || exit 0
     backup_is_mounted && exit 0      # immer noch eingehängt → später
     check_only=1
   fi
@@ -659,7 +858,7 @@ cmd_run() {
   if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     local oldpid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
     if [[ -n "$oldpid" ]] && kill -0 "$oldpid" 2>/dev/null; then
-      (( force )) && print "Es läuft bereits ein Backup – Fortschritt: ssd-backup status -w"
+      (( force )) && print "Es läuft bereits ein Backup – Fortschritt: tresorli status -w"
       exit 0
     fi
     rm -rf "$LOCK_DIR"; mkdir "$LOCK_DIR"
@@ -680,15 +879,19 @@ cmd_run() {
   local -a names=(); for id in $due; do load_source "$id"; names+=("$SRC_NAME"); done
   S=(state running phase connect started $(now) pid $$ percent 0 sources_total ${#due} sources "${(j:, :)names}")
   save_status
-  (( check_only )) || log "=== Backup gestartet: ${(j:, :)names} → $RESTIC_REPOSITORY"
+  (( check_only )) || log "=== Backup gestartet: ${(j:, :)names} → $(target_label)"
 
   local i
   for i in {1..5}; do
-    restic cat config >/dev/null 2>>"$LOG_FILE" && break
-    (( i == 5 )) && fail "pCloud-Repository nicht erreichbar (Internet? Passwort?)"
+    if (( ENCRYPTION )); then
+      restic cat config >/dev/null 2>>"$LOG_FILE" && break
+    else
+      command rclone about "$RCLONE_REMOTE:" >/dev/null 2>>"$LOG_FILE" && break
+    fi
+    (( i == 5 )) && fail "pCloud nicht erreichbar (Internet? $( (( ENCRYPTION )) && print 'Passwort?' || print 'Anmeldung?'))"
     sleep 60
   done
-  remove_stale_locks >/dev/null
+  (( ENCRYPTION )) && remove_stale_locks >/dev/null
 
   local -a forget_args=(--group-by host,tags
       --keep-daily $KEEP_DAILY --keep-weekly $KEEP_WEEKLY
@@ -700,7 +903,12 @@ cmd_run() {
       local sp
       if sp=$(storage_problem); then
         log "SPEICHER: $sp"
-        if ! backup_is_mounted; then
+        if (( ! ENCRYPTION )); then
+          S[phase]=cleanup; save_status
+          log "Alte Versionen entfernen, um Platz zu schaffen"
+          plain_cleanup
+          storage_refresh --repo
+        elif ! backup_is_mounted; then
           # zuerst mit den Aufbewahrungsregeln Platz schaffen
           S[phase]=cleanup; save_status
           log "Alte Stände entfernen + prune, um Platz zu schaffen"
@@ -736,7 +944,7 @@ cmd_run() {
   fi
 
   # --- ausstehende Reparatur aus einem früheren Lauf zuerst erledigen -----
-  if [[ -f "$STATE_DIR/needs_repair" ]]; then
+  if (( ENCRYPTION )) && [[ -f "$STATE_DIR/needs_repair" ]]; then
     log "Ausstehende Reparatur aus früherem Lauf"
     verify_repo; local v=$?
     if (( v == 1 )); then
@@ -767,14 +975,22 @@ cmd_run() {
       source_result warning "Nicht mehr verfügbar – wird beim nächsten Mal gesichert" 0
       continue
     fi
-    if ! build_backup_args; then
-      source_result error "Keiner der Ordner aus der Liste existiert"
-      continue
+    if (( ENCRYPTION )); then
+      if ! build_backup_args; then
+        source_result error "Keiner der Ordner aus der Liste existiert"
+        continue
+      fi
+      log "--- $SRC_NAME ($n/${#due}): ${(j:, :)BACKUP_PATHS}"
+    else
+      if ! build_plain_filter; then
+        source_result error "Keiner der Ordner aus der Liste existiert"
+        continue
+      fi
+      log "--- $SRC_NAME ($n/${#due}) → pCloud:$PLAIN_PATH/$(plain_name)"
     fi
-    log "--- $SRC_NAME ($n/${#due}): ${(j:, :)BACKUP_PATHS}"
     notify "Läuft" "Backup von $SRC_NAME nach pCloud gestartet"
 
-    do_backup; rc=$?
+    if (( ENCRYPTION )); then do_backup; rc=$?; else do_backup_plain; rc=$?; fi
 
     if (( rc == 90 )); then
       # Speicher voll/Limit erreicht: diese und alle weiteren Quellen anhalten
@@ -789,7 +1005,7 @@ cmd_run() {
       log "WARNUNG ($SRC_NAME): einige Dateien konnten nicht gelesen werden (siehe oben)"
       source_result warning "Einige Dateien wurden übersprungen"
     elif (( rc != 0 )); then
-      source_result error "restic backup beendet mit Code $rc"
+      source_result error "$( (( ENCRYPTION )) && print restic || print rclone) beendet mit Code $rc"
     else
       source_result ok ""
     fi
@@ -800,7 +1016,8 @@ cmd_run() {
   local final_state=$overall final_msg="${(j:; :)msgs}"
 
   # --- Schnellprüfung, bei Bedarf automatisch reparieren --------------------
-  verify_repo; local v=$?
+  local v=0
+  if (( ENCRYPTION )); then verify_repo; v=$?; fi
   if (( v == 1 )); then
     touch "$STATE_DIR/needs_repair"
     repair_repo; local r=$?
@@ -821,7 +1038,9 @@ cmd_run() {
 
   # --- Aufräumen (gilt für alle Quellen, je Stichwort getrennt) -----------
   S[state]=running; S[phase]=cleanup; save_status
-  if (( v == 4 )); then
+  if (( ! ENCRYPTION )); then
+    plain_cleanup
+  elif (( v == 4 )); then
     log "Aufräumen übersprungen (Backup ist eingehängt)"
   elif (( $(stamp_age_days "$STATE_DIR/last_prune") >= PRUNE_EVERY_DAYS )); then
     log "Alte Stände entfernen + prune"
@@ -832,7 +1051,7 @@ cmd_run() {
   fi
 
   # --- Integritätsprüfung mit Lesen der Daten (Stichprobe 5 %) --------------
-  if (( v != 4 && $(stamp_age_days "$STATE_DIR/last_check") >= CHECK_EVERY_DAYS )); then
+  if (( ENCRYPTION && v != 4 && $(stamp_age_days "$STATE_DIR/last_check") >= CHECK_EVERY_DAYS )); then
     S[phase]=check; save_status
     log "Integritätsprüfung (Stichprobe 5 %)"
     if restic check --read-data-subset=5% >> "$LOG_FILE" 2>&1; then
@@ -860,7 +1079,7 @@ cmd_run() {
   if [[ $final_state == ok ]]; then
     notify "Erfolgreich" "${S[sources]} gesichert – Dauer $(hdur $(( S[finished] - S[started] )))"
   else
-    notify "Mit Warnungen fertig" "${S[message]} – siehe: ssd-backup log"
+    notify "Mit Warnungen fertig" "${S[message]} – siehe: tresorli log"
   fi
 }
 
@@ -882,7 +1101,7 @@ source_result() {   # source_result ok|warning|error MELDUNG [ERFOLG=1]
 }
 
 # ---------------------------------------------------------------------------
-#  Statusanzeige:  ssd-backup status [-w]
+#  Statusanzeige:  tresorli status [-w]
 # ---------------------------------------------------------------------------
 bar() {
   local -i w=30 n=$(( ${1%.*} * 30 / 100 ))
@@ -896,7 +1115,7 @@ bar() {
 print_status() {
   load_status
   local B=$'\e[1m' D=$'\e[2m' R=$'\e[0m' G=$'\e[32m' Y=$'\e[33m' E=$'\e[31m' C=$'\e[36m'
-  print "${B}SSD-Backup${R}  ${D}→ pCloud:$REPO_PATH${R}\n"
+  print "${B}Tresorli${R}  ${D}→ $(target_label)${R}\n"
 
   local state=${S[state]:-none}
   # läuft laut Datei, aber Prozess ist weg → abgebrochen
@@ -940,7 +1159,7 @@ print_status() {
   print "\n  ${B}Quellen${R}"
   local id dot avail inc exc scope last warn ts; local -a ids; ids=($(source_ids))
   local -A L
-  (( ${#ids} )) || print "  ${D}keine – hinzufügen mit: ssd-backup source add${R}"
+  (( ${#ids} )) || print "  ${D}keine – hinzufügen mit: tresorli source add${R}"
   for id in $ids; do
     load_source "$id"
     if src_present; then dot="${G}●${R}"; src_external && avail="angesteckt" || avail="intern"
@@ -984,15 +1203,16 @@ cmd_status() {
 # ---------------------------------------------------------------------------
 SETTABLE_KEYS=(MIN_HOURS_BETWEEN KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY
   PRUNE_EVERY_DAYS CHECK_EVERY_DAYS NOTIFICATIONS NOTIFY_PROGRESS RCLONE_CONNECTIONS
-  RUN_ON_MOUNT SCHEDULE INTERVAL_HOURS DAILY_TIME MAX_REPO_GB MIN_FREE_GB)
+  RUN_ON_MOUNT SCHEDULE INTERVAL_HOURS DAILY_TIME MAX_REPO_GB MIN_FREE_GB ENCRYPTION PLAIN_KEEP_DAYS)
 
-cmd_set() {   # ssd-backup set KEY WERT [KEY WERT …]
-  (( $# >= 2 && $# % 2 == 0 )) || { print "Aufruf: ssd-backup set SCHLÜSSEL WERT …" >&2; return 1; }
+cmd_set() {   # tresorli set KEY WERT [KEY WERT …]
+  (( $# >= 2 && $# % 2 == 0 )) || { print "Aufruf: tresorli set SCHLÜSSEL WERT …" >&2; return 1; }
   while (( $# )); do
     local k=$1 v=$2; shift 2
     (( ${SETTABLE_KEYS[(Ie)$k]} )) || { print "Unbekannte Einstellung: $k" >&2; return 1; }
     case $k in
       SCHEDULE)   [[ $v == (interval|daily|none) ]] ;;
+      ENCRYPTION) [[ $v == (0|1) ]] ;;
       DAILY_TIME) [[ $v =~ '^([01][0-9]|2[0-3]):[0-5][0-9]$' ]] ;;
       *)          [[ $v == <-> ]] ;;
     esac || { print "Ungültiger Wert für $k: $v" >&2; return 1; }
@@ -1020,7 +1240,7 @@ schedule_text() {
 
 cmd_schedule() {
   if [[ "$1" != apply ]]; then print -r -- "Zeitplan: $(schedule_text)"; return; fi
-  local label=com.user.ssd-backup plist="$HOME/Library/LaunchAgents/com.user.ssd-backup.plist" trig=""
+  local label=com.user.tresorli plist="$HOME/Library/LaunchAgents/com.user.tresorli.plist" trig=""
   (( RUN_ON_MOUNT )) && trig+="  <key>StartOnMount</key>       <true/>"$'\n'
   case $SCHEDULE in
     interval) trig+="  <key>StartInterval</key>      <integer>$(( ${INTERVAL_HOURS:-1} * 3600 ))</integer>"$'\n' ;;
@@ -1036,7 +1256,7 @@ cmd_schedule() {
   <key>ProgramArguments</key>
   <array>
     <string>/bin/zsh</string>
-    <string>$HOME/bin/ssd-backup</string>
+    <string>$HOME/bin/tresorli</string>
     <string>run</string>
   </array>
 ${trig}  <key>LowPriorityIO</key>      <true/>
@@ -1062,8 +1282,53 @@ PLIST
 # ---------------------------------------------------------------------------
 # Backup im Finder einhängen. Fehler landen im Protokoll und in mount.err
 # (die App zeigt die letzte Zeile davon an).
+# Ist unter $1 ein Dateisystem eingehängt? (fragt das Dateisystem nicht ab)
+is_mounted() { mount | grep -qF " on $1 ("; }
+
+# Tagesansicht bauen: $VIEW_DIR/<JJJJ-MM-TT>/<Quelle> → Verweis in den Mount.
+# Pro Tag und Quelle wird der letzte Stand dieses Tages gezeigt.
+build_view() {
+  local mp=$1 json tmp="$VIEW_DIR.neu.$$" id day tag sid paths name root rel target n
+  local -A names roots
+  json=$(restic snapshots --json 2>/dev/null) || return 1
+  for id in $(source_ids); do
+    load_source "$id" || continue
+    names[$SRC_TAG]=$SRC_NAME; roots[$SRC_TAG]=$SRC_ROOT
+  done
+  rm -rf "$tmp"; mkdir -p "$tmp"
+  print -r -- "Von Tresorli erzeugt – wird beim Aushängen entfernt." > "$tmp/.tresorli-ansicht"
+  n=0
+  while IFS=$'\t' read -r day tag sid paths; do
+    [[ -n "$sid" ]] || continue
+    root=${roots[$tag]}
+    if [[ -z "$root" ]]; then
+      # Quelle gibt es nicht mehr: gemeinsamer Elternordner der gesicherten Pfade
+      root=${paths%%$'\x01'*}; [[ "$paths" == *$'\x01'* ]] && root=${root:h}
+    fi
+    name=${names[$tag]:-${tag:-${root:t}}}; name=${name//\//-}; [[ -n "$name" ]] || name="Stand"
+    rel=${root#/}
+    target="$mp/ids/$sid${rel:+/$rel}"
+    mkdir -p "$tmp/$day"
+    [[ -e "$tmp/$day/$name" || -L "$tmp/$day/$name" ]] && name="$name ($tag)"
+    ln -s "$target" "$tmp/$day/$name" && (( n++ ))
+  done < <(jq -r '
+      map(. + {tag: ((.tags // [""])[0])})
+      | group_by([.time[0:10], .tag]) | map(max_by(.time)) | .[]
+      | [.time[0:10], .tag, .short_id, (.paths | join("\u0001"))] | @tsv' <<<"$json")
+  remove_view
+  mv "$tmp" "$VIEW_DIR"
+  log "Tagesansicht: $n Stände in $VIEW_DIR"
+}
+
+# Tagesansicht entfernen – nur wenn sie von uns stammt
+remove_view() {
+  [[ -f "$VIEW_DIR/.tresorli-ansicht" ]] && rm -rf "$VIEW_DIR"
+  return 0
+}
+
 cmd_browse() {
-  local mp="${1:-$HOME/restic-mount}" err="$STATE_DIR/mount.err" rc
+  if (( ! ENCRYPTION )); then open_plain; return; fi
+  local mp="${1:-$MOUNT_DIR}" err="$STATE_DIR/mount.err" rc pid i
   mkdir -p "$STATE_DIR"; : > "$err"
   if [[ ! -d /Library/Filesystems/macfuse.fs ]]; then
     print -r -- "macFUSE ist nicht installiert – zum Durchstöbern nötig: brew install --cask macfuse (danach Systemerweiterung erlauben und neu starten)" | tee "$err" >&2
@@ -1072,15 +1337,28 @@ cmd_browse() {
   if ! mkdir -p "$mp" 2>>"$err"; then
     log "Einhängen: Ordner $mp nicht anlegbar: $(tail -n1 "$err")"; cat "$err" >&2; return 1
   fi
+  is_mounted "$mp" || remove_view       # Reste eines abgebrochenen Laufs
   log "Einhängen nach $mp …"
   # Cache immer lokal: liegt er auf einer externen Platte und wird die
   # abgesteckt, hängt der Mount (und alles, was hineinschaut) dauerhaft.
-  RESTIC_CACHE_DIR="$HOME/Library/Caches/ssd-backup-restic" \
-    command restic -o rclone.connections=${RCLONE_CONNECTIONS:-2} mount "$mp" 2>>"$err"; rc=$?
-  if (( rc )); then
+  RESTIC_CACHE_DIR="$HOME/Library/Caches/tresorli-restic" \
+    command restic -o rclone.connections=${RCLONE_CONNECTIONS:-2} mount "$mp" 2>>"$err" &
+  pid=$!
+  trap 'kill -INT $pid 2>/dev/null' INT TERM HUP
+  for i in {1..300}; do
+    is_mounted "$mp" && break
+    kill -0 $pid 2>/dev/null || break
+    sleep 1
+  done
+  if is_mounted "$mp"; then
+    build_view "$mp" || log "WARNUNG: Tagesansicht konnte nicht erstellt werden – Stände unter $mp/snapshots"
+  fi
+  wait $pid; rc=$?
+  remove_view
+  if (( rc && rc != 130 )); then
     log "Einhängen fehlgeschlagen (Exit $rc):"; sed 's/^/    /' "$err" >> "$LOG_FILE"; cat "$err" >&2
   else
-    log "Backup ausgehängt."
+    log "Backup ausgehängt."; rc=0
   fi
   return $rc
 }
@@ -1094,12 +1372,12 @@ fetch_release() {
   [[ -n "$GITHUB_TOKEN" ]] && hdr+=(-H "Authorization: Bearer $GITHUB_TOKEN")
   json=$(curl -fsSL --max-time 20 "${hdr[@]}" "https://api.github.com/repos/$UPDATE_REPO/releases/latest" 2>/dev/null) || return 1
   REL_VERSION=$(jq -r '.tag_name // empty' <<<"$json"); REL_VERSION=${REL_VERSION#v}
-  REL_ASSET=$(jq -r '[.assets[]? | select(.name | test("^ssd-backup-.*\\.zip$"))][0].url // empty' <<<"$json")
+  REL_ASSET=$(jq -r '[.assets[]? | select(.name | test("^tresorli-.*\\.zip$"))][0].url // empty' <<<"$json")
   [[ -n "$REL_VERSION" && -n "$REL_ASSET" ]]
 }
 version_newer() { autoload -Uz is-at-least; [[ "$1" != "$2" ]] && is-at-least "$2" "$1"; }   # $1 neuer als $2?
 
-# ssd-backup update [--check]
+# tresorli update [--check]
 #   --check: nur nachsehen (Exit 0 = Update da, 1 = aktuell, 2 = Fehler)
 cmd_update() {
   local check=0 uf="$STATE_DIR/update_available" pid tmp dir rc; local -a hdr
@@ -1107,12 +1385,12 @@ cmd_update() {
   if ! fetch_release; then
     print -u2 "Konnte das neueste Release auf GitHub nicht abrufen (offline?)."; return 2
   fi
-  if ! version_newer "$REL_VERSION" "$SSD_BACKUP_VERSION"; then
-    rm -f "$uf"; print "Aktuell – Version $SSD_BACKUP_VERSION."
+  if ! version_newer "$REL_VERSION" "$TRESORLI_VERSION"; then
+    rm -f "$uf"; print "Aktuell – Version $TRESORLI_VERSION."
     (( check )) && return 1; return 0
   fi
   print -r -- "$REL_VERSION" > "$uf"
-  if (( check )); then print "Update verfügbar: $SSD_BACKUP_VERSION → $REL_VERSION"; return 0; fi
+  if (( check )); then print "Update verfügbar: $TRESORLI_VERSION → $REL_VERSION"; return 0; fi
 
   pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
   if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
@@ -1126,11 +1404,11 @@ cmd_update() {
      || ! ditto -x -k "$tmp/release.zip" "$tmp/x"; then
     print -u2 "Download fehlgeschlagen."; log "Update auf $REL_VERSION: Download fehlgeschlagen"; rm -rf "$tmp"; return 2
   fi
-  dir="$tmp/x/ssd-backup"
-  if [[ ! -f "$dir/ssd-backup" || ! -f "$dir/install.sh" ]]; then
+  dir="$tmp/x/tresorli"
+  if [[ ! -f "$dir/tresorli" || ! -f "$dir/install.sh" ]]; then
     print -u2 "Das Paket ist unvollständig."; log "Update auf $REL_VERSION: Paket unvollständig"; rm -rf "$tmp"; return 2
   fi
-  log "Update $SSD_BACKUP_VERSION → $REL_VERSION …"
+  log "Update $TRESORLI_VERSION → $REL_VERSION …"
   zsh "$dir/install.sh" --update 2>&1 | tee -a "$LOG_FILE"; rc=${pipestatus[1]}
   rm -rf "$tmp"
   if (( rc )); then log "Update fehlgeschlagen (Exit $rc)"; else rm -f "$uf"; log "Update auf $REL_VERSION fertig."; fi
@@ -1140,12 +1418,17 @@ cmd_update() {
 # ---------------------------------------------------------------------------
 #  Stände (Snapshots) manuell löschen
 # ---------------------------------------------------------------------------
-# ssd-backup delete [--no-prune] ID …   (IDs: ssd-backup snapshots)
+# tresorli delete [--no-prune] ID …   (IDs: tresorli snapshots)
 cmd_delete() {
   local prune=1 oldpid rc=0
   [[ "$1" == --no-prune ]] && { prune=0; shift; }
-  (( $# )) || { print -u2 "Aufruf: ssd-backup delete [--no-prune] STAND-ID …   (IDs zeigt: ssd-backup snapshots)"; return 1; }
-  if backup_is_mounted; then
+  (( $# )) || { print -u2 "Aufruf: tresorli delete [--no-prune] STAND-ID …   (IDs zeigt: tresorli snapshots)"; return 1; }
+  local a
+  if (( ! ENCRYPTION )); then
+    for a in "$@"; do
+      [[ $a == Versionen/<->-<->-<-> ]] || { print -u2 "Bei lesbaren Dateien lassen sich nur Versionen löschen, z. B.: tresorli delete Versionen/2026-11-20"; return 1; }
+    done
+  elif backup_is_mounted; then
     print -u2 "Das Backup ist gerade im Finder eingehängt – erst aushängen (⏏︎ in der App)."; return 4
   fi
   if ! mkdir "$LOCK_DIR" 2>/dev/null; then
@@ -1164,11 +1447,23 @@ cmd_delete() {
   S=(state running phase delete started $(now) pid $$ percent 0 message "" sources "$# Stände")
   save_status
   log "=== Stände löschen: $*"
+  if (( ! ENCRYPTION )); then
+    local fails=0
+    for a in "$@"; do
+      command rclone purge "$RCLONE_REMOTE:$PLAIN_PATH/$a" >> "$LOG_FILE" 2>&1 || { log "FEHLER: $a nicht gelöscht"; (( fails++ )); }
+    done
+    storage_refresh --repo
+    S=("${(@kv)PREV_S}"); save_status
+    log "=== $(( $# - fails )) Versionen gelöscht"
+    (( fails )) && { print -u2 "$fails von $# konnten nicht gelöscht werden – siehe Protokoll."; return 1; }
+    print "Gelöscht: $# $( (( $# == 1 )) && print Version || print Versionen) – Backup belegt jetzt $(hbytes ${ST[repo]})."
+    return 0
+  fi
   remove_stale_locks >/dev/null
   if ! restic forget "$@" >> "$LOG_FILE" 2>&1; then
     log "FEHLER: Löschen fehlgeschlagen"
     S=("${(@kv)PREV_S}"); save_status
-    print -u2 "Löschen fehlgeschlagen – siehe Protokoll (ssd-backup log)."; return 1
+    print -u2 "Löschen fehlgeschlagen – siehe Protokoll (tresorli log)."; return 1
   fi
   if (( prune )); then
     S[phase]=prune; save_status
@@ -1179,50 +1474,52 @@ cmd_delete() {
   storage_refresh --repo
   S=("${(@kv)PREV_S}"); save_status      # Anzeige wieder auf den letzten Backup-Lauf
   log "=== $# Stände gelöscht"
-  if (( rc )); then print "Gelöscht: $# Stände (Speicher wird beim nächsten Aufräumen freigegeben)."
-  elif (( prune )); then print "Gelöscht: $# Stände – Backup belegt jetzt $(hbytes ${ST[repo]})."
-  else print "Gelöscht: $# Stände (Speicher wird beim nächsten Aufräumen freigegeben)."; fi
+  local w; (( $# == 1 )) && w="1 Stand" || w="$# Stände"
+  if (( rc )); then print "Gelöscht: $w (Speicher wird beim nächsten Aufräumen freigegeben)."
+  elif (( prune )); then print "Gelöscht: $w – Backup belegt jetzt $(hbytes ${ST[repo]})."
+  else print "Gelöscht: $w (Speicher wird beim nächsten Aufräumen freigegeben)."; fi
   return 0
 }
 
 cmd_help() {
   cat <<'EOF'
-ssd-backup – verschlüsseltes Backup von Platten/Ordnern nach pCloud
+tresorli – verschlüsseltes Backup von Platten/Ordnern nach pCloud
 
-  ssd-backup status            aktuellen Stand anzeigen
-  ssd-backup status -w         live mitverfolgen (Ctrl-C beendet)
-  ssd-backup run --force [ID …]  Backup sofort starten (in diesem Terminal)
-  ssd-backup start [ID …]      Backup sofort im Hintergrund starten (ohne ID: alle verfügbaren)
-  ssd-backup stop              laufendes Backup abbrechen
-  ssd-backup pause | resume    Automatik pausieren / wieder aktivieren
-  ssd-backup browse            Backup im Finder einhängen (~/restic-mount)
+  tresorli status            aktuellen Stand anzeigen
+  tresorli status -w         live mitverfolgen (Ctrl-C beendet)
+  tresorli run --force [ID …]  Backup sofort starten (in diesem Terminal)
+  tresorli start [ID …]      Backup sofort im Hintergrund starten (ohne ID: alle verfügbaren)
+  tresorli stop              laufendes Backup abbrechen
+  tresorli pause | resume    Automatik pausieren / wieder aktivieren
+  tresorli browse            Backup im Finder öffnen: ein Ordner pro Tag in ~/Tresorli-Stände
 
-  ssd-backup sources           alle Quellen (Platten/Ordner) anzeigen
-  ssd-backup source add [PFAD] [NAME]   Platte oder Ordner hinzufügen (ohne Pfad: Finder-Dialog)
-  ssd-backup source remove ID           Quelle entfernen (Stände in pCloud bleiben)
-  ssd-backup source enable|disable ID   Quelle (de)aktivieren
-  ssd-backup source rename ID NAME
+  tresorli sources           alle Quellen (Platten/Ordner) anzeigen
+  tresorli source add [PFAD] [NAME]   Platte oder Ordner hinzufügen (ohne Pfad: Finder-Dialog)
+  tresorli source remove ID           Quelle entfernen (Stände in pCloud bleiben)
+  tresorli source enable|disable ID   Quelle (de)aktivieren
+  tresorli source rename ID NAME
 
   Ordnerlisten gelten je Quelle – mit -s ID wählen (sonst die erste):
-  ssd-backup include [-s ID] add [ORDNER …]   Ordner sichern (ohne Angabe: Finder-Dialog)
-  ssd-backup include remove [ORDNER]  aus der Liste nehmen (ohne Angabe: Auswahl)
-  ssd-backup exclude add [ORDNER|MUSTER …]   Ordner/Muster ausschließen
-  ssd-backup exclude remove [ORDNER]
-  ssd-backup lists             beide Listen anzeigen
-  ssd-backup edit              Einstellungen + Listen im Texteditor öffnen
-  ssd-backup set KEY WERT      Einstellung ändern, z. B.: set SCHEDULE daily DAILY_TIME 03:00
-  ssd-backup schedule [apply]  Zeitplan anzeigen / nach Änderung aktivieren
+  tresorli include [-s ID] add [ORDNER …]   Ordner sichern (ohne Angabe: Finder-Dialog)
+  tresorli include remove [ORDNER]  aus der Liste nehmen (ohne Angabe: Auswahl)
+  tresorli exclude add [ORDNER|MUSTER …]   Ordner/Muster ausschließen
+  tresorli exclude remove [ORDNER]
+  tresorli lists             beide Listen anzeigen
+  tresorli edit              Einstellungen + Listen im Texteditor öffnen
+  tresorli set KEY WERT      Einstellung ändern, z. B.: set SCHEDULE daily DAILY_TIME 03:00
+  tresorli schedule [apply]  Zeitplan anzeigen / nach Änderung aktivieren
 
-  ssd-backup update [--check]  auf neue Version prüfen und installieren
-  ssd-backup version           installierte Version anzeigen
+  tresorli update [--check]  auf neue Version prüfen und installieren
+  tresorli version           installierte Version anzeigen
 
-  ssd-backup snapshots [--json]  alle gesicherten Stände
-  ssd-backup delete ID …       Stände löschen und Speicher freigeben (--no-prune: nur löschen)
-  ssd-backup storage [--json]  pCloud-Speicher und Größe des Backups anzeigen
-  ssd-backup set MAX_REPO_GB 500   Backup auf 500 GB begrenzen (0 = kein Limit)
-  ssd-backup log               Protokoll live ansehen
-  ssd-backup restic …          beliebiger restic-Befehl mit dem Backup,
-                               z. B.: ssd-backup restic restore latest --target ~/Desktop/restore --include "/Volumes/…/Fotos"
+  tresorli snapshots [--json]  alle gesicherten Stände
+  tresorli delete ID …       Stände löschen und Speicher freigeben (--no-prune: nur löschen)
+  tresorli storage [--json]  pCloud-Speicher und Größe des Backups anzeigen
+  tresorli encryption on|off  verschlüsselt sichern (Standard) oder lesbare Dateien in pCloud
+  tresorli set MAX_REPO_GB 500   Backup auf 500 GB begrenzen (0 = kein Limit)
+  tresorli log               Protokoll live ansehen
+  tresorli restic …          beliebiger restic-Befehl mit dem Backup,
+                               z. B.: tresorli restic restore latest --target ~/Desktop/restore --include "/Volumes/…/Fotos"
 
 Ist include leer, wird die ganze Quelle gesichert. Eine Datei ".nobackup"
 in einem Ordner schließt diesen Ordner ebenfalls aus.
@@ -1240,14 +1537,18 @@ case $cmd in
   sources)            cmd_source list ;;
   source|src)         cmd_source "$@" ;;
   edit)               open -t "$SETTINGS" "$SOURCES_DIR"/*/source.conf(N) "$SOURCES_DIR"/*/include.txt(N) "$SOURCES_DIR"/*/exclude.txt(N) ;;
-  snapshots|snap)     if [[ "$1" == --json ]]; then restic snapshots --json; else restic snapshots "$@"; fi ;;
+  snapshots|snap)     if (( ! ENCRYPTION )); then
+                        if [[ "$1" == --json ]]; then plain_snapshots_json
+                        else print "Ältere Versionen (lesbare Dateien, pCloud:$PLAIN_PATH/Versionen):"; plain_snapshots_json | jq -r '.[].short_id' | sed 's/^/  /'; fi
+                      elif [[ "$1" == --json ]]; then restic snapshots --json; else restic snapshots "$@"; fi ;;
+  encryption|enc)     cmd_encryption "$@" ;;
   delete|forget)      cmd_delete "$@" ;;
   storage|space)      cmd_storage "$@" ;;
   log)                tail -n 40 -f "$LOG_FILE" ;;
   restic)             restic "$@" ;;
   start)              # Backup über launchd starten (läuft unabhängig vom Terminal/der App)
                       print -rl -- "$@" > "$STATE_DIR/force_next"
-                      launchctl kickstart "gui/$(id -u)/com.user.ssd-backup" ;;
+                      launchctl kickstart "gui/$(id -u)/com.user.tresorli" ;;
   stop)               pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
                       if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
                         kill -TERM "$pid" && print "Backup wird abgebrochen."
@@ -1258,7 +1559,7 @@ case $cmd in
   set)                cmd_set "$@" ;;
   schedule)           cmd_schedule "$@" ;;
   update)             cmd_update "$@" ;;
-  version|--version)  print -r -- "$SSD_BACKUP_VERSION" ;;
+  version|--version)  print -r -- "$TRESORLI_VERSION" ;;
   help|-h|--help)     cmd_help ;;
   --force)            cmd_run --force ;;   # Kompatibilität mit altem Aufruf
   *)                  print "Unbekannter Befehl: $cmd\n"; cmd_help; exit 1 ;;

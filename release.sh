@@ -9,9 +9,9 @@
 #  Vorher im CHANGELOG.md einen Abschnitt „## [1.2.0] – Datum“ anlegen –
 #  er wird zu den Release-Notizen auf GitHub.
 #
-#  Das Paket (ssd-backup-<version>.zip) enthält das Programm, install.sh,
+#  Das Paket (tresorli-<version>.zip) enthält das Programm, install.sh,
 #  die fertig gebaute App (Apple Silicon + Intel) und die App-Quellen.
-#  'ssd-backup update' und die App laden es von dort.
+#  'tresorli update' und die App laden es von dort.
 # ============================================================================
 set -e
 HERE="${0:A:h}"; cd "$HERE"
@@ -33,30 +33,34 @@ if [[ -z "${notes//[[:space:]]/}" ]]; then
 fi
 
 # Version eintragen
-sed -i '' "s/^SSD_BACKUP_VERSION=\"[^\"]*\"/SSD_BACKUP_VERSION=\"$VER\"/" ssd-backup
-zsh -n ssd-backup
+sed -i '' "s/^TRESORLI_VERSION=\"[^\"]*\"/TRESORLI_VERSION=\"$VER\"/" tresorli
+zsh -n tresorli
 
 # App für beide Prozessoren bauen
 zsh app/build.sh --no-install --universal
 
 # Paket zusammenstellen
-rm -rf dist; mkdir -p dist/ssd-backup/app
-cp ssd-backup install.sh README.md CHANGELOG.md dist/ssd-backup/
-cp app/SSDBackup.swift app/build.sh dist/ssd-backup/app/
-ditto app/build/SSD-Backup.app dist/ssd-backup/SSD-Backup.app
+rm -rf dist; mkdir -p dist/tresorli/app
+cp tresorli install.sh README.md CHANGELOG.md dist/tresorli/
+cp app/Tresorli.swift app/build.sh dist/tresorli/app/
+ditto app/build/Tresorli.app dist/tresorli/Tresorli.app
+(cd dist && ditto -c -k --keepParent tresorli "tresorli-$VER.zip")
+# Übergangspaket für Installationen von vor der Umbenennung (ssd-backup ≤ 1.1):
+# deren Update sucht "ssd-backup-*.zip" mit Ordner "ssd-backup/" und Datei "ssd-backup"
+mv dist/tresorli dist/ssd-backup && cp dist/ssd-backup/tresorli dist/ssd-backup/ssd-backup
 (cd dist && ditto -c -k --keepParent ssd-backup "ssd-backup-$VER.zip")
-cp get.sh dist/
 rm -rf dist/ssd-backup
-print "Paket: $HERE/dist/ssd-backup-$VER.zip"
+cp get.sh dist/
+print "Paket: $HERE/dist/tresorli-$VER.zip (+ Übergangspaket ssd-backup-$VER.zip)"
 
 if (( PUBLISH )); then
-  if [[ -n "$(git status --porcelain ssd-backup)" ]]; then
-    git commit -q -m "Version $VER" ssd-backup
+  if [[ -n "$(git status --porcelain tresorli)" ]]; then
+    git commit -q -m "Version $VER" tresorli
   fi
   git tag -a "v$VER" -m "Version $VER"
   git push -q && git push -q origin "v$VER"
   print -r -- "$notes" > dist/notes.md
-  gh release create "v$VER" "dist/ssd-backup-$VER.zip" dist/get.sh \
+  gh release create "v$VER" "dist/tresorli-$VER.zip" "dist/ssd-backup-$VER.zip" dist/get.sh \
     --title "Version $VER" --notes-file dist/notes.md
   print "Veröffentlicht: Version $VER"
 fi

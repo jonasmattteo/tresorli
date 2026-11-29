@@ -1,7 +1,27 @@
 # Changelog
 
-Alle Änderungen an SSD-Backup. Neue Versionen installiert die App über
-**Aktualisieren** oder `ssd-backup update`.
+Alle Änderungen an Tresorli (bis 1.1: „SSD-Backup“). Neue Versionen
+installiert die App über **Aktualisieren** oder `tresorli update`.
+
+## [2.0.0] – 2026-11-29
+
+### Neu
+- **Neuer Name: Tresorli.** App, Befehl (`tresorli`), Ordner und GitHub-Repo
+  heißen jetzt so. Das Update zieht bestehende Installationen automatisch um:
+  Einstellungen, Quellen, Protokoll, Zeitplan und Autostart werden übernommen,
+  die alte App wird ersetzt. Die Stände in pCloud bleiben unverändert, und
+  `ssd-backup` funktioniert als Befehl weiter.
+- **Verschlüsselung ein- oder ausschaltbar** (Standard: an). Ausgeschaltet
+  sichert Tresorli mit rclone normale, lesbare Dateien nach
+  pCloud/Backups/Tresorli-Dateien. Ersetzte oder gelöschte Dateien kommen pro
+  Tag in einen Ordner „Versionen“ und werden nach 30 Tagen entfernt
+  (einstellbar). Speicherlimit, Überwachung und Löschen funktionieren in beiden
+  Modi. Umschalten in Einstellungen → Speicher & Stände oder mit
+  `tresorli encryption on|off`.
+- **Durchstöbern zeigt einen Ordner pro Tag** (`~/Tresorli-Stände`) mit allen
+  Platten und Ordnern, die an diesem Tag gesichert wurden, unter ihrem Namen,
+  statt einem Ordner pro Quelle und Uhrzeit.
+- Der Installer fragt bei der Einrichtung, ob verschlüsselt werden soll.
 
 ## [1.1.0] – 2026-11-19
 

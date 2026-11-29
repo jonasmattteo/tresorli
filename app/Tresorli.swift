@@ -1,4 +1,4 @@
-// SSD-Backup – Menüleisten-App für das Skript ~/bin/ssd-backup
+// Tresorli – Menüleisten-App für das Skript ~/bin/tresorli
 // Bauen: siehe build.sh
 
 import SwiftUI
@@ -8,11 +8,11 @@ import AppKit
 
 enum Paths {
     static let home = FileManager.default.homeDirectoryForCurrentUser.path
-    static let cli = home + "/bin/ssd-backup"
-    static let confDir = home + "/.config/ssd-backup"
+    static let cli = home + "/bin/tresorli"
+    static let confDir = home + "/.config/tresorli"
     static let settings = confDir + "/settings.conf"
     static let sourcesDir = confDir + "/sources"
-    static let stateDir = home + "/Library/Application Support/ssd-backup"
+    static let stateDir = home + "/Library/Application Support/tresorli"
     static let statusJSON = stateDir + "/status.json"
     static let lastRunJSON = stateDir + "/last_run.json"
     static let storageJSON = stateDir + "/storage.json"
@@ -20,12 +20,13 @@ enum Paths {
     static let sourcesState = stateDir + "/sources"
     static let paused = stateDir + "/paused"
     static let needsRepair = stateDir + "/needs_repair"
-    static let log = home + "/Library/Logs/ssd-backup.log"
-    static let mountPoint = home + "/restic-mount"
-    static let appAgent = home + "/Library/LaunchAgents/com.user.ssd-backup-app.plist"
+    static let log = home + "/Library/Logs/tresorli.log"
+    static let mountPoint = home + "/.tresorli-mount"
+    static let viewDir = home + "/Tresorli-Stände"
+    static let appAgent = home + "/Library/LaunchAgents/com.user.tresorli-app.plist"
 }
 
-/// Führt `ssd-backup <args>` aus und liefert die Ausgabe.
+/// Führt `tresorli <args>` aus und liefert die Ausgabe.
 @discardableResult
 func runCLI(_ args: [String], includeStderr: Bool = true) -> (status: Int32, output: String) {
     let p = Process()
@@ -244,6 +245,7 @@ struct SettingsDraft: Equatable {
     var notifications = true, notifyProgress = true
     var connections = 2
     var maxRepoGB = 0, minFreeGB = 10
+    var plainKeepDays = 30
 
     init() {}
     init(_ s: [String: String]) {
@@ -259,6 +261,7 @@ struct SettingsDraft: Equatable {
         notifyProgress = i("NOTIFY_PROGRESS", 1) != 0
         connections = i("RCLONE_CONNECTIONS", 2)
         maxRepoGB = i("MAX_REPO_GB", 0); minFreeGB = i("MIN_FREE_GB", 10)
+        plainKeepDays = i("PLAIN_KEEP_DAYS", 30)
     }
 
     var pairs: [String] {
@@ -269,7 +272,8 @@ struct SettingsDraft: Equatable {
          "KEEP_MONTHLY", "\(keepMonthly)", "KEEP_YEARLY", "\(keepYearly)",
          "NOTIFICATIONS", notifications ? "1" : "0", "NOTIFY_PROGRESS", notifyProgress ? "1" : "0",
          "RCLONE_CONNECTIONS", "\(connections)",
-         "MAX_REPO_GB", "\(max(0, maxRepoGB))", "MIN_FREE_GB", "\(max(0, minFreeGB))"]
+         "MAX_REPO_GB", "\(max(0, maxRepoGB))", "MIN_FREE_GB", "\(max(0, minFreeGB))",
+         "PLAIN_KEEP_DAYS", "\(max(1, plainKeepDays))"]
     }
 
     func scheduleDiffers(from o: SettingsDraft) -> Bool {
@@ -312,6 +316,10 @@ final class BackupModel: ObservableObject {
     @Published var lastRun: [String: String] = [:]
     @Published var lastSuccess: Date?
     @Published var repoPath = ""
+    @Published var switchingEncryption = false
+    /// verschlüsselt (restic) oder lesbare Dateien (rclone)?
+    var encrypted: Bool { settings["ENCRYPTION"] != "0" }
+    var targetPath: String { encrypted ? repoPath : (settings["PLAIN_PATH"] ?? "Backups/Tresorli-Dateien") }
     @Published var sources: [BackupSource] = []
     @Published var selectedSourceID: String?
     /// Auswahl in der Seitenleiste des Einstellungsfensters: "source:<id>", "schedule" oder "general"
@@ -330,7 +338,7 @@ final class BackupModel: ObservableObject {
     @Published var draft = SettingsDraft()
     @Published var settingsMessage: String?
     @Published var applying = false
-    /// Neuere Version auf GitHub (aus "update_available", geschrieben von `ssd-backup update --check`)
+    /// Neuere Version auf GitHub (aus "update_available", geschrieben von `tresorli update --check`)
     @Published var updateVersion: String?
     /// letzte Speichermessung (storage.json): total, used, free, repo, limit, reserve, measured
     @Published var storage: [String: Double] = [:]
@@ -367,6 +375,44 @@ final class BackupModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.checkForUpdate() }
         updateTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.checkForUpdate() }
+        }
+    }
+
+    // MARK: Verschlüsselung
+
+    func setEncryption(_ on: Bool) {
+        guard on != encrypted, !switchingEncryption else { return }
+        if isRunning { message = "Während ein Backup läuft, lässt sich die Verschlüsselung nicht umschalten."; return }
+        let plain = settings["PLAIN_PATH"] ?? "Backups/Tresorli-Dateien"
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        if on {
+            alert.messageText = "Verschlüsselung einschalten?"
+            alert.informativeText = "Ab dem nächsten Backup wird wieder verschlüsselt mit Ständen nach pCloud/\(repoPath) gesichert. Gibt es dort noch kein Backup, wird alles neu hochgeladen.\n\nDie lesbaren Dateien in pCloud/\(plain) bleiben bestehen, bis du sie löschst."
+            alert.addButton(withTitle: "Einschalten")
+        } else {
+            alert.messageText = "Verschlüsselung ausschalten?"
+            alert.informativeText = "Ab dem nächsten Backup werden alle Dateien als normale, lesbare Kopie nach pCloud/\(plain) hochgeladen – das dauert so lange wie ein erstes Backup und braucht zusätzlich Platz.\n\nJeder mit Zugang zu deinem pCloud-Konto kann die Dateien dann lesen. Statt Ständen gibt es einen Ordner „Versionen“ mit den an einem Tag ersetzten oder gelöschten Dateien.\n\nDas verschlüsselte Backup in pCloud/\(repoPath) bleibt bestehen."
+            alert.addButton(withTitle: "Ausschalten").hasDestructiveAction = true
+        }
+        alert.addButton(withTitle: "Abbrechen")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        switchingEncryption = true
+        DispatchQueue.global().async {
+            let r = runCLI(["encryption", on ? "on" : "off"])
+            Task { @MainActor in
+                self.switchingEncryption = false
+                self.refresh()
+                self.snapshots = []; self.snapSel = []; self.snapLoaded = false
+                switch r.status {
+                case 0: self.snapMessage = nil
+                case 10: self.snapMessage = "Für die Verschlüsselung braucht es einmalig ein Passwort. Im Terminal einrichten: tresorli encryption on"
+                default: self.snapMessage = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                self.measureStorage()
+                self.loadSnapshots()
+            }
         }
     }
 
@@ -423,9 +469,13 @@ final class BackupModel: ObservableObject {
         let losingNewest = Set(chosen.filter { newest[$0.tag] == $0.id }.map { sourceName(forTag: $0.tag) })
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = chosen.count == 1 ? "1 Stand löschen?" : "\(chosen.count) Stände löschen?"
-        var info = "Die ausgewählten Stände werden aus dem Backup auf pCloud entfernt und der Speicher wird freigegeben. Das lässt sich nicht rückgängig machen.\n\nDas Aufräumen auf pCloud kann einige Minuten dauern; solange startet kein Backup."
-        if !losingNewest.isEmpty {
+        let what = encrypted ? (chosen.count == 1 ? "1 Stand" : "\(chosen.count) Stände")
+                             : (chosen.count == 1 ? "1 Versionen-Ordner" : "\(chosen.count) Versionen-Ordner")
+        alert.messageText = "\(what) löschen?"
+        var info = encrypted
+            ? "Die ausgewählten Stände werden aus dem Backup auf pCloud entfernt und der Speicher wird freigegeben. Das lässt sich nicht rückgängig machen.\n\nDas Aufräumen auf pCloud kann einige Minuten dauern; solange startet kein Backup."
+            : "Die an diesen Tagen ersetzten oder gelöschten Dateien werden aus pCloud entfernt. Der aktuelle Stand bleibt unverändert."
+        if encrypted, !losingNewest.isEmpty {
             info += "\n\nAchtung: Darunter ist der neueste Stand von \(losingNewest.sorted().joined(separator: ", "))."
         }
         alert.informativeText = info
@@ -436,7 +486,7 @@ final class BackupModel: ObservableObject {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
         deleting = true
-        snapMessage = "Lösche \(chosen.count == 1 ? "1 Stand" : "\(chosen.count) Stände") und gebe Speicher frei …"
+        snapMessage = "Lösche \(what) …"
         let ids = chosen.map(\.id)
         DispatchQueue.global().async {
             let r = runCLI(["delete"] + ids)
@@ -517,7 +567,7 @@ final class BackupModel: ObservableObject {
     }
 
     var stateMessage: String {
-        if status["state"] == "running" && !isRunning { return "Abgebrochen (Mac aus / SSD entfernt?)" }
+        if status["state"] == "running" && !isRunning { return "Abgebrochen (Mac aus / Platte entfernt?)" }
         return status["message"] ?? ""
     }
 
@@ -626,7 +676,7 @@ final class BackupModel: ObservableObject {
     func refresh() { apply(Self.gather()) }
 
     private var refreshing = false
-    private let ioQueue = DispatchQueue(label: "ssd-backup.refresh", qos: .utility)
+    private let ioQueue = DispatchQueue(label: "tresorli.refresh", qos: .utility)
 
     /// Regelmäßige Aktualisierung im Hintergrund, damit die Menüleiste nie hängt.
     func refreshInBackground() {
@@ -691,6 +741,11 @@ final class BackupModel: ObservableObject {
     }
 
     func browse() {
+        if !encrypted {
+            // lesbare Dateien: pCloud Drive oder pCloud im Browser öffnen
+            DispatchQueue.global().async { runCLI(["browse"]) }
+            return
+        }
         if mounted { openSnapshots(); return }
         mounting = true
         let p = Process()
@@ -709,7 +764,13 @@ final class BackupModel: ObservableObject {
             for _ in 0..<180 {   // großer Index über pCloud kann dauern
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 if mountedPaths().contains(Paths.mountPoint) {
-                    self.refresh(); self.openSnapshots(); return
+                    self.refresh()
+                    // Tagesordner abwarten (die CLI baut sie gleich nach dem Einhängen)
+                    for _ in 0..<45 where !FileManager.default.fileExists(atPath: Paths.viewDir + "/.tresorli-ansicht") {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        if self.mountProcess == nil { break }
+                    }
+                    self.openSnapshots(); return
                 }
                 if self.mountProcess == nil { break }
             }
@@ -729,8 +790,13 @@ final class BackupModel: ObservableObject {
     }
 
     func openSnapshots() {
-        // Übersicht aller Stände (ein Ordner pro Datum + "latest")
-        NSWorkspace.shared.open(URL(fileURLWithPath: Paths.mountPoint + "/snapshots"))
+        // ein Ordner pro Tag mit allen an dem Tag gesicherten Quellen; sonst restic-Übersicht
+        let view = Paths.viewDir
+        if FileManager.default.fileExists(atPath: view + "/.tresorli-ansicht") {
+            NSWorkspace.shared.open(URL(fileURLWithPath: view))
+        } else {
+            NSWorkspace.shared.open(URL(fileURLWithPath: Paths.mountPoint + "/snapshots"))
+        }
     }
 
     func unmount() {
@@ -797,7 +863,7 @@ final class BackupModel: ObservableObject {
             <?xml version="1.0" encoding="UTF-8"?>
             <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
             <plist version="1.0"><dict>
-              <key>Label</key><string>com.user.ssd-backup-app</string>
+              <key>Label</key><string>com.user.tresorli-app</string>
               <key>ProgramArguments</key><array><string>/usr/bin/open</string><string>-g</string><string>\(appPath)</string></array>
               <key>RunAtLoad</key><true/>
             </dict></plist>
@@ -914,14 +980,14 @@ struct StatusView: View {
             HStack {
                 Image(systemName: "externaldrive.fill").foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text("SSD-Backup").font(.headline)
-                    Text("\(m.sources.count) \(m.sources.count == 1 ? "Quelle" : "Quellen") → pCloud/\(m.repoPath)").font(.caption).foregroundStyle(.secondary)
+                    Text("Tresorli").font(.headline)
+                    Text("\(m.sources.count) \(m.sources.count == 1 ? "Quelle" : "Quellen") → pCloud/\(m.targetPath)" + (m.encrypted ? "" : " · unverschlüsselt")).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
             }
 
             if m.cliMissing {
-                Label("~/bin/ssd-backup fehlt – bitte install.sh ausführen.", systemImage: "xmark.octagon")
+                Label("~/bin/tresorli fehlt – bitte install.sh ausführen.", systemImage: "xmark.octagon")
                     .foregroundStyle(.red).font(.callout)
             }
 
@@ -962,7 +1028,12 @@ struct StatusView: View {
                     .disabled(!m.anyAvailable)
                     .help("Alle angesteckten/verfügbaren Quellen jetzt sichern")
                 }
-                if m.mounted {
+                if !m.encrypted {
+                    Button { m.browse() } label: {
+                        Label("In pCloud ansehen", systemImage: "folder").frame(maxWidth: .infinity)
+                    }
+                    .help("Die lesbaren Dateien in pCloud Drive bzw. im Browser öffnen")
+                } else if m.mounted {
                     Button { m.openSnapshots() } label: {
                         Label("Im Finder öffnen", systemImage: "folder").frame(maxWidth: .infinity)
                     }
@@ -979,8 +1050,8 @@ struct StatusView: View {
             }
             .controlSize(.large)
 
-            if m.mounted {
-                Text("Im Finder: jeder Ordner mit Datum = ein Stand, **latest** = neuester. Dateien herausziehen = wiederherstellen.")
+            if m.mounted && m.encrypted {
+                Text("Im Finder: ein Ordner pro Tag mit allen an dem Tag gesicherten Platten und Ordnern. Dateien herausziehen = wiederherstellen.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
 
@@ -1404,6 +1475,20 @@ struct SettingsForm: View {
     @ViewBuilder var storageSections: some View {
         let st = m.storage
         Section {
+            Toggle(isOn: Binding(get: { m.encrypted }, set: { m.setEncryption($0) })) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Backup verschlüsseln")
+                    Text(m.encrypted
+                         ? "Stände pro Tag, platzsparend, nur mit deinem Passwort lesbar – pCloud/\(m.repoPath)"
+                         : "Aus: normale, lesbare Dateien in pCloud/\(m.targetPath) – für jeden mit Zugang zum pCloud-Konto sichtbar")
+                        .font(.caption).foregroundStyle(m.encrypted ? Color.secondary : Color.orange)
+                }
+            }
+            .disabled(m.switchingEncryption || m.isRunning)
+        } header: {
+            Text("Verschlüsselung")
+        }
+        Section {
             if let total = st["total"], let used = st["used"], total > 0 {
                 LabeledContent("pCloud-Konto") {
                     Text("\(fmtBytes(used)) von \(fmtBytes(total)) belegt · \(fmtBytes(st["free"] ?? 0)) frei")
@@ -1475,8 +1560,10 @@ struct SettingsForm: View {
                                      set: { on in if on { m.snapSel.insert(snap.id) } else { m.snapSel.remove(snap.id) } })) {
                     HStack {
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(snap.time.formatted(date: .abbreviated, time: .shortened))
-                            Text(m.sourceName(forTag: snap.tag) + " · " + snap.shortID)
+                            Text(snap.tag == "versionen" ? snap.time.formatted(date: .complete, time: .omitted)
+                                                         : snap.time.formatted(date: .abbreviated, time: .shortened))
+                            Text(snap.tag == "versionen" ? "an diesem Tag ersetzte oder gelöschte Dateien"
+                                                         : m.sourceName(forTag: snap.tag) + " · " + snap.shortID)
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -1504,23 +1591,36 @@ struct SettingsForm: View {
                 .disabled(m.snapSel.isEmpty || m.deleting || m.snapLoading)
             }
         } header: {
-            Text("Gesicherte Stände")
+            Text(m.encrypted ? "Gesicherte Stände" : "Ältere Versionen")
         } footer: {
-            Text("„neu“ = beim jeweiligen Backup hochgeladene Daten. Wie viel das Löschen eines Stands freigibt, hängt davon ab, ob andere Stände dieselben Daten noch brauchen. Alte Stände werden ohnehin nach den Aufbewahrungsregeln automatisch entfernt.")
+            Text(m.encrypted
+                 ? "„neu“ = beim jeweiligen Backup hochgeladene Daten. Wie viel das Löschen eines Stands freigibt, hängt davon ab, ob andere Stände dieselben Daten noch brauchen. Alte Stände werden ohnehin nach den Aufbewahrungsregeln automatisch entfernt."
+                 : "Der aktuelle Stand liegt lesbar in pCloud/\(m.targetPath)/<Quelle>. Ersetzte oder gelöschte Dateien landen pro Tag unter „Versionen“ und werden nach \(m.savedSettings.plainKeepDays) Tagen automatisch entfernt.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
     @ViewBuilder var generalSections: some View {
-        Section {
-            Stepper("Tägliche Stände: \(m.draft.keepDaily)", value: $m.draft.keepDaily, in: 0...60)
-            Stepper("Wöchentliche Stände: \(m.draft.keepWeekly)", value: $m.draft.keepWeekly, in: 0...52)
-            Stepper("Monatliche Stände: \(m.draft.keepMonthly)", value: $m.draft.keepMonthly, in: 0...120)
-            Stepper("Jährliche Stände: \(m.draft.keepYearly)", value: $m.draft.keepYearly, in: 0...50)
-        } header: {
-            Text("Aufbewahrung")
-        } footer: {
-            Text("Gilt für jede Quelle getrennt. Ältere Stände werden einmal pro Woche entfernt.").font(.caption).foregroundStyle(.secondary)
+        if m.encrypted {
+            Section {
+                Stepper("Tägliche Stände: \(m.draft.keepDaily)", value: $m.draft.keepDaily, in: 0...60)
+                Stepper("Wöchentliche Stände: \(m.draft.keepWeekly)", value: $m.draft.keepWeekly, in: 0...52)
+                Stepper("Monatliche Stände: \(m.draft.keepMonthly)", value: $m.draft.keepMonthly, in: 0...120)
+                Stepper("Jährliche Stände: \(m.draft.keepYearly)", value: $m.draft.keepYearly, in: 0...50)
+            } header: {
+                Text("Aufbewahrung")
+            } footer: {
+                Text("Gilt für jede Quelle getrennt. Ältere Stände werden einmal pro Woche entfernt.").font(.caption).foregroundStyle(.secondary)
+            }
+        } else {
+            Section {
+                Stepper("Alte Versionen behalten: \(m.draft.plainKeepDays) Tage", value: $m.draft.plainKeepDays, in: 1...3650)
+            } header: {
+                Text("Aufbewahrung")
+            } footer: {
+                Text("Unverschlüsselt gibt es keine Stände: ersetzte oder gelöschte Dateien kommen pro Tag in den Ordner „Versionen“ und werden nach dieser Zeit entfernt.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         }
 
         Section("Mitteilungen") {
@@ -1548,11 +1648,11 @@ struct SettingsForm: View {
 // MARK: - App
 
 @main
-struct SSDBackupApp: App {
+struct TresorliApp: App {
     @StateObject private var model = BackupModel()
 
     init() {
-        // Testmodus: SSD-Backup --render <ordner> → Vorschaubilder der Oberfläche
+        // Testmodus: Tresorli --render <ordner> → Vorschaubilder der Oberfläche
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--render"), i + 1 < args.count {
             let dir = args[i + 1]
@@ -1593,8 +1693,9 @@ struct SSDBackupApp: App {
             let now = Date()
             m.snapshots = (0..<5).map { i in
                 SnapshotInfo(id: "id\(i)", shortID: String(format: "a1b2c3%02d", i), time: now.addingTimeInterval(Double(-i) * 86400),
-                             tag: m.sources.first?.tag ?? "ssd", host: "mac", dataAdded: Double(1_200_000_000 / (i + 1)),
-                             totalBytes: 930_000_000_000, files: 120_000)
+                             tag: m.encrypted ? (m.sources.first?.tag ?? "ssd") : "versionen", host: "mac",
+                             dataAdded: m.encrypted ? Double(1_200_000_000 / (i + 1)) : nil,
+                             totalBytes: m.encrypted ? 930_000_000_000 : nil, files: 120_000)
             }
             m.snapLoaded = true
             m.snapSel = ["id3", "id4"]
@@ -1617,7 +1718,7 @@ struct SSDBackupApp: App {
         }
         .menuBarExtraStyle(.window)
 
-        Window("SSD-Backup – Einstellungen", id: "settings") {
+        Window("Tresorli – Einstellungen", id: "settings") {
             SettingsWindow().environmentObject(model)
         }
         .windowResizability(.contentMinSize)

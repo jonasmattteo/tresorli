@@ -1,23 +1,23 @@
 #!/bin/zsh
 # ============================================================================
-#  install.sh – richtet das SSD-Backup nach pCloud ein (oder aktualisiert es).
+#  install.sh – richtet Tresorli ein (Backup nach pCloud) oder aktualisiert es.
 #  Kann gefahrlos mehrfach ausgeführt werden: erledigte Schritte werden
 #  übersprungen, vorhandene Einstellungen und Ordnerlisten bleiben erhalten.
 #
 #  install.sh --update   nur Programm + App ersetzen, keine Rückfragen
-#                        (wird von 'ssd-backup update' benutzt)
+#                        (wird von 'tresorli update' benutzt)
 # ============================================================================
 set -e
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 HERE="${0:A:h}"
 UPDATE=0; [[ "$1" == --update ]] && UPDATE=1
-LABEL="com.user.ssd-backup"
+LABEL="com.user.tresorli"
 BIN_DIR="$HOME/bin"
-CMD="$BIN_DIR/ssd-backup"
-OLD_SCRIPT="$BIN_DIR/ssd-backup.sh"
+CMD="$BIN_DIR/tresorli"
+OLD_SCRIPT="$BIN_DIR/ssd-backup.sh"     # allererste Version
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-CONF_DIR="$HOME/.config/ssd-backup"
+CONF_DIR="$HOME/.config/tresorli"
 SETTINGS="$CONF_DIR/settings.conf"
 
 step() { print -P "\n%F{cyan}==> $*%f"; }
@@ -45,16 +45,39 @@ elif (( ! UPDATE )); then
   fi
 fi
 
+# Umzug von "ssd-backup" (bis 1.1) auf "Tresorli" -----------------------------
+UID_NUM=$(id -u)
+OLD_LABEL="com.user.ssd-backup"; OLD_PLIST="$HOME/Library/LaunchAgents/$OLD_LABEL.plist"
+OLD_APP_AGENT="$HOME/Library/LaunchAgents/com.user.ssd-backup-app.plist"
+had_old_autostart=0; old_app_running=0
+if [[ -f "$OLD_PLIST" || -d "$HOME/Applications/SSD-Backup.app" || -d "$HOME/.config/ssd-backup" ]]; then
+  step "Umzug: aus SSD-Backup wird Tresorli"
+  launchctl bootout "gui/$UID_NUM/$OLD_LABEL" 2>/dev/null || true
+  rm -f "$OLD_PLIST"
+  if [[ -f "$OLD_APP_AGENT" ]]; then had_old_autostart=1; rm -f "$OLD_APP_AGENT"; fi
+  pgrep -x SSD-Backup >/dev/null && old_app_running=1
+  pkill -x SSD-Backup 2>/dev/null && sleep 1 || true
+  rm -rf "$HOME/Applications/SSD-Backup.app"
+  # Einstellungen, Zustand und Protokoll übernimmt der neue Befehl selbst (migrate_legacy)
+  [[ -d "$HOME/restic-mount" ]] && ! mount | grep -q " on $HOME/restic-mount " && rmdir "$HOME/restic-mount" 2>/dev/null
+  ok "alte App und Automatik entfernt – Einstellungen und Stände bleiben"
+fi
+
 # 2) Befehl installieren + Standard-Konfiguration anlegen ----------------------
-step "2/8  Befehl 'ssd-backup' installieren"
+step "2/8  Befehl 'tresorli' installieren"
 mkdir -p "$BIN_DIR" "${PLIST:h}" "$HOME/Library/Logs"
-install -m 755 "$HERE/ssd-backup" "$CMD"
-"$CMD" help >/dev/null          # legt ~/.config/ssd-backup/* an, falls nötig
+install -m 755 "$HERE/tresorli" "$CMD"
+"$CMD" help >/dev/null          # legt ~/.config/tresorli/* an bzw. übernimmt ssd-backup
+# alter Befehlsname funktioniert weiter
+if [[ -e "$BIN_DIR/ssd-backup" || -L "$BIN_DIR/ssd-backup" ]]; then
+  rm -f "$BIN_DIR/ssd-backup"; ln -s "$CMD" "$BIN_DIR/ssd-backup"
+  ok "'ssd-backup' ist jetzt ein Verweis auf 'tresorli'"
+fi
 ok "installiert: $CMD"
 ok "Einstellungen: $CONF_DIR"
 source "$SETTINGS"
 
-# Werte aus der alten Version (ssd-backup.sh) übernehmen
+# Werte aus der allerersten Version (ssd-backup.sh) übernehmen
 if (( ! UPDATE )) && [[ -f "$OLD_SCRIPT" ]]; then
   old_name=$(sed -n 's/^SSD_NAME="\(.*\)".*/\1/p' "$OLD_SCRIPT" | head -1)
   if [[ -n "$old_name" && "$SSD_NAME" == "MeineSSD" ]]; then
@@ -76,7 +99,7 @@ else
 step "3/8  Was soll gesichert werden?"
 if [[ -n "$("$CMD" sources 2>/dev/null | grep -v 'Noch keine')" ]]; then
   "$CMD" sources | sed 's/^/  /'
-  ok "Weitere Platten/Ordner: in der App unter „Quellen & Ordner …“ oder mit 'ssd-backup source add'"
+  ok "Weitere Platten/Ordner: in der App unter „Quellen & Ordner …“ oder mit 'tresorli source add'"
 else
   vols=()
   for v in /Volumes/*(N/); do [[ "${v:t}" != "Macintosh HD" ]] && vols+=("${v:t}"); done
@@ -105,9 +128,17 @@ else
   ok "Remote '$RCLONE_REMOTE' angelegt"
 fi
 
-# 5) Passwort -----------------------------------------------------------------
-step "5/8  Backup-Passwort im Schlüsselbund"
-if [[ -n "$PASSWORD_COMMAND" ]]; then
+# 5) Verschlüsselung + Passwort ---------------------------------------------
+step "5/8  Verschlüsselung"
+if [[ -z "$PASSWORD_COMMAND" ]] && ! security find-generic-password -a "$USER" -s "$KEYCHAIN_SERVICE" >/dev/null 2>&1; then
+  print "    Verschlüsselt (empfohlen): Stände pro Tag, platzsparend, nur mit Passwort lesbar."
+  print "    Unverschlüsselt: normale Dateien in pCloud, im pCloud-Web direkt ansehbar."
+  read "enc?    Backup verschlüsseln? [J/n]: "
+  if [[ "$enc" == [nN]* ]]; then "$CMD" set ENCRYPTION 0; ENCRYPTION=0; else "$CMD" set ENCRYPTION 1; ENCRYPTION=1; fi
+fi
+if (( ! ${ENCRYPTION:-1} )); then
+  ok "unverschlüsselt: lesbare Dateien in pCloud → ${PLAIN_PATH:-Backups/Tresorli-Dateien} (umschaltbar in der App)"
+elif [[ -n "$PASSWORD_COMMAND" ]]; then
   ok "eigener PASSWORD_COMMAND in settings.conf"
 elif security find-generic-password -a "$USER" -s "$KEYCHAIN_SERVICE" >/dev/null 2>&1; then
   ok "Passwort bereits im Schlüsselbund"
@@ -120,7 +151,9 @@ fi
 
 # 6) Repository anlegen -------------------------------------------------------
 step "6/8  Backup-Repository auf pCloud"
-if "$CMD" restic cat config >/dev/null 2>&1; then
+if (( ! ${ENCRYPTION:-1} )); then
+  ok "nicht nötig (unverschlüsselt)"
+elif "$CMD" restic cat config >/dev/null 2>&1; then
   ok "Repository existiert bereits (pCloud → $REPO_PATH)"
 else
   "$CMD" restic init
@@ -136,28 +169,28 @@ ok "launchd-Job '$LABEL' aktiv"
 
 if [[ -f "$OLD_SCRIPT" ]]; then rm -f "$OLD_SCRIPT"; ok "alte Version ssd-backup.sh entfernt"; fi
 
-# ~/bin in den PATH, damit 'ssd-backup' überall funktioniert
+# ~/bin in den PATH, damit 'tresorli' überall funktioniert
 if (( ! UPDATE )) && [[ ":$PATH:" != *":$BIN_DIR:"* ]] && ! grep -qs 'HOME/bin' "$HOME/.zshrc"; then
-  read "addp?    '~/bin' zum PATH in ~/.zshrc hinzufügen (damit 'ssd-backup' direkt geht)? [J/n]: "
+  read "addp?    '~/bin' zum PATH in ~/.zshrc hinzufügen (damit 'tresorli' direkt geht)? [J/n]: "
   if [[ "$addp" != [nN]* ]]; then
-    print '\nexport PATH="$HOME/bin:$PATH"   # ssd-backup' >> "$HOME/.zshrc"
+    print '\nexport PATH="$HOME/bin:$PATH"   # tresorli' >> "$HOME/.zshrc"
     ok "PATH ergänzt – gilt in neuen Terminal-Fenstern"
   fi
 fi
 
 # 8) Menüleisten-App ----------------------------------------------------------
 step "8/8  Menüleisten-App"
-APP_DEST="$HOME/Applications/SSD-Backup.app"
+APP_DEST="$HOME/Applications/Tresorli.app"
 have_app=0
-if [[ -d "$HERE/SSD-Backup.app" ]]; then
+if [[ -d "$HERE/Tresorli.app" ]]; then
   # fertig gebaute App aus dem Release-Paket
-  was_running=0; pgrep -x SSD-Backup >/dev/null && was_running=1
+  was_running=0; pgrep -x Tresorli >/dev/null && was_running=1
   mkdir -p "${APP_DEST:h}"
-  pkill -x SSD-Backup 2>/dev/null && sleep 1 || true
+  pkill -x Tresorli 2>/dev/null && sleep 1 || true
   rm -rf "$APP_DEST"
-  ditto "$HERE/SSD-Backup.app" "$APP_DEST"
+  ditto "$HERE/Tresorli.app" "$APP_DEST"
   xattr -dr com.apple.quarantine "$APP_DEST" 2>/dev/null || true
-  (( ! UPDATE || was_running )) && open "$APP_DEST"
+  (( ! UPDATE || was_running || old_app_running )) && open "$APP_DEST"
   ok "installiert: $APP_DEST"
   have_app=1
 elif command -v swiftc >/dev/null; then
@@ -167,14 +200,14 @@ else
   print "    ⚠︎ swiftc fehlt – App übersprungen. Installieren mit: xcode-select --install"
 fi
 if (( have_app )); then
-  APP_AGENT="$HOME/Library/LaunchAgents/com.user.ssd-backup-app.plist"
-  if [[ ! -f "$APP_AGENT" ]]; then
+  APP_AGENT="$HOME/Library/LaunchAgents/com.user.tresorli-app.plist"
+  if [[ ! -f "$APP_AGENT" ]] && (( ! UPDATE || had_old_autostart )); then
     cat > "$APP_AGENT" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Label</key><string>com.user.ssd-backup-app</string>
-  <key>ProgramArguments</key><array><string>/usr/bin/open</string><string>-g</string><string>$HOME/Applications/SSD-Backup.app</string></array>
+  <key>Label</key><string>com.user.tresorli-app</string>
+  <key>ProgramArguments</key><array><string>/usr/bin/open</string><string>-g</string><string>$HOME/Applications/Tresorli.app</string></array>
   <key>RunAtLoad</key><true/>
 </dict></plist>
 EOF
@@ -185,9 +218,9 @@ fi
 if (( UPDATE )); then print -P "\n%F{green}Update fertig – Version $("$CMD" version).%f"; exit 0; fi
 
 print -P "\n%F{green}Fertig!%f"
-print "  Hilfe:                       ssd-backup help"
-print "  Weitere Platte/Ordner:       ssd-backup source add"
-print "  Ordner auswählen:            ssd-backup include add"
-print "  Ordner ausschließen:         ssd-backup exclude add"
-print "  Backup jetzt starten:        ssd-backup run --force"
-print "  Fortschritt live ansehen:    ssd-backup status -w"
+print "  Hilfe:                       tresorli help"
+print "  Weitere Platte/Ordner:       tresorli source add"
+print "  Ordner auswählen:            tresorli include add"
+print "  Ordner ausschließen:         tresorli exclude add"
+print "  Backup jetzt starten:        tresorli run --force"
+print "  Fortschritt live ansehen:    tresorli status -w"

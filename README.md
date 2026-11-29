@@ -1,21 +1,32 @@
-# SSD-Backup → pCloud (verschlüsselt, automatisch)
+# Tresorli
 
-Sichert externe Platten, interne Platten oder einzelne Ordner mit **restic**
-(Verschlüsselung + Versionen) über **rclone** nach pCloud. **launchd** startet
-das Backup automatisch.
+Tresorli sichert externe Platten, interne Platten oder einzelne Ordner
+automatisch nach **pCloud** – mit einer kleinen App in der Menüleiste.
+
+- **Verschlüsselt (Standard):** mit [restic](https://restic.net). Ein Stand pro
+  Backup, platzsparend (unveränderte Daten werden nie doppelt gespeichert), nur
+  mit deinem Passwort lesbar – auch für pCloud nicht.
+- **Unverschlüsselt (wahlweise):** mit [rclone](https://rclone.org) als normale,
+  lesbare Dateien, direkt im pCloud-Web oder in pCloud Drive ansehbar.
+
+**launchd** startet das Backup automatisch, beim Einstecken einer Platte und nach Zeitplan.
+
+> Bis Version 1.1 hieß das Projekt „SSD-Backup“ (`ssd-backup`). Das Update auf
+> 2.0 zieht Einstellungen, Quellen und Stände automatisch um; `ssd-backup`
+> funktioniert als Befehl weiter.
 
 ## Installieren
 
 Voraussetzung: [Homebrew](https://brew.sh). Die Platte anstecken, dann im Terminal:
 ```bash
-zsh -c "$(curl -fsSL https://github.com/jonasmattteo/ssd-backup/releases/latest/download/get.sh)"
+zsh -c "$(curl -fsSL https://github.com/jonasmattteo/tresorli/releases/latest/download/get.sh)"
 ```
-Das lädt das neueste [Release](https://github.com/jonasmattteo/ssd-backup/releases)
+Das lädt das neueste [Release](https://github.com/jonasmattteo/tresorli/releases)
 und startet die Einrichtung. Sie installiert restic, rclone, jq und auf Wunsch
 macFUSE, fragt nach der Platte, verbindet pCloud und legt das Passwort im
 Schlüsselbund ab. Die Menüleisten-App ist fertig gebaut dabei (Apple Silicon und Intel).
 
-Ohne Terminal-Einzeiler: `ssd-backup-<version>.zip` aus dem Release laden,
+Ohne Terminal-Einzeiler: `tresorli-<version>.zip` aus dem Release laden,
 entpacken und im Terminal `zsh install.sh` im entpackten Ordner ausführen.
 
 ## Aktualisieren
@@ -26,8 +37,8 @@ Die App prüft alle 6 Stunden auf neue Versionen und zeigt dann
 **„Version X ist verfügbar – Aktualisieren“**. Manuell: ⚙︎ → **Nach Updates suchen**,
 oder im Terminal:
 ```bash
-ssd-backup update          # prüfen und installieren
-ssd-backup update --check  # nur prüfen
+tresorli update          # prüfen und installieren
+tresorli update --check  # nur prüfen
 ```
 Ein Update ersetzt nur Programm und App. Quellen, Ordnerlisten, Einstellungen,
 pCloud-Verbindung und Passwort bleiben unverändert. Während ein Backup läuft,
@@ -41,15 +52,15 @@ unlesbar – auch für pCloud.
 > Systemeinstellungen → Datenschutz & Sicherheit → **Festplattenvollzugriff**
 > → `/bin/zsh` hinzufügen.
 
-## Menüleisten-App „SSD-Backup“
+## Menüleisten-App „Tresorli“
 
-Der Installer legt eine kleine App für die Menüleiste an (`~/Applications/SSD-Backup.app`)
+Der Installer legt eine kleine App für die Menüleiste an (`~/Applications/Tresorli.app`)
 und startet sie beim Anmelden. Ein Klick auf das Laufwerk-Symbol oben rechts zeigt:
 
 - Zustand, Fortschritt mit Restzeit und welche Quelle gerade gesichert wird
 - alle Quellen mit angesteckt ja/nein, letztem Backup und ▶︎ zum Einzeln-Sichern
 - **Backup starten** (alle verfügbaren Quellen) / **Abbrechen** (bereits Hochgeladenes bleibt erhalten)
-- **Durchstöbern**: hängt das Backup im Finder ein und öffnet die Übersicht aller Stände;
+- **Durchstöbern**: hängt das Backup im Finder ein und öffnet einen Ordner pro Tag (unverschlüsselt: „In pCloud ansehen“);
   ⏏︎ hängt es wieder aus
 - **Einstellungen …**: ein Fenster für alles – links die Seitenleiste mit
   - **Quellen**: Platten/Ordner hinzufügen (+) oder entfernen (−); je Quelle
@@ -63,17 +74,26 @@ und startet sie beim Anmelden. Ein Klick auf das Laufwerk-Symbol oben rechts zei
 Während des Backups zeigt das Symbol die Prozentzahl an. Neu bauen nach
 Änderungen: `zsh app/build.sh`
 
-## Das eingehängte Backup im Finder
+## Durchstöbern: ein Ordner pro Tag
 
-| Ordner | Inhalt |
-|---|---|
-| `snapshots/` | **Hier hineinschauen.** Ein Unterordner pro Stand, benannt nach Datum und Uhrzeit. `latest` ist immer der neueste. |
-| `hosts/MacBook-Pro/` | Dieselben Stände, gruppiert nach Computer |
-| `ids/` | Dieselben Stände, benannt nach ihrer Kennung (z. B. `9f334e82`) |
-| `tags/ssd/` | Dieselben Stände, gruppiert nach Stichwort |
+**Durchstöbern** hängt das Backup ein und öffnet im Finder den Ordner
+`~/Tresorli-Stände`: **ein Ordner pro Tag**, darin alle Platten und Ordner, die
+an diesem Tag gesichert wurden – mit ihrem Namen aus Tresorli:
 
-Alle vier zeigen also **dieselben Daten**, nur anders sortiert. Innerhalb eines
-Stands steht der volle Pfad, z. B. `latest/Volumes/MeineSSD/Bilder/…`.
+```
+Tresorli-Stände/
+  2026-11-27/
+    Fotos-Platte/       ← externe Platte
+    Dokumente/          ← Ordner auf dem Mac
+  2026-11-28/
+    Fotos-Platte/
+```
+
+Wurde eine Quelle an einem Tag mehrmals gesichert, zeigt der Tagesordner den
+letzten Stand. Ältere Tage dünnen sich nach den Aufbewahrungsregeln aus
+(z. B. ein Stand pro Woche, pro Monat). Der Ordner wird beim Aushängen (⏏︎)
+wieder entfernt; die eigentlichen Daten liegen im Mount `~/.tresorli-mount`.
+
 **Wiederherstellen = Datei oder Ordner aus dem Finder herausziehen.** Das
 eingehängte Backup ist schreibgeschützt; Öffnen dauert etwas, weil die Daten aus
 pCloud geladen und entschlüsselt werden.
@@ -84,11 +104,11 @@ Nach dem Stöbern also wieder aushängen.
 ## Stand anzeigen (Terminal)
 
 ```bash
-ssd-backup status       # einmal anzeigen
-ssd-backup status -w    # live mitverfolgen (Ctrl-C beendet)
+tresorli status       # einmal anzeigen
+tresorli status -w    # live mitverfolgen (Ctrl-C beendet)
 ```
 ```
-SSD-Backup  MeineSSD → pCloud:Backups/SSD
+Tresorli  → pCloud:Backups/Tresorli
 
   Zustand      ● läuft – Sichere Dateien  (seit 1 Std. 12 Min.)
   Fortschritt  ████████████████░░░░░░░░░░░░░░  55.0 %
@@ -113,14 +133,14 @@ hochgeladen), jede mit eigenem Stichwort, eigener Ordnerliste und eigenem
 „zuletzt gesichert“.
 
 ```bash
-ssd-backup sources                          # alle Quellen anzeigen
-ssd-backup source add                       # Finder-Dialog: Platte oder Ordner wählen
-ssd-backup source add "/Volumes/Archiv"     # externe Platte
-ssd-backup source add ~/Documents           # interner Ordner
-ssd-backup source add /                     # ganze interne Platte (ohne System/Caches)
-ssd-backup source disable archiv            # vorübergehend nicht automatisch sichern
-ssd-backup source remove archiv             # entfernen (Stände in pCloud bleiben)
-ssd-backup start archiv                     # nur diese Quelle jetzt sichern
+tresorli sources                          # alle Quellen anzeigen
+tresorli source add                       # Finder-Dialog: Platte oder Ordner wählen
+tresorli source add "/Volumes/Archiv"     # externe Platte
+tresorli source add ~/Documents           # interner Ordner
+tresorli source add /                     # ganze interne Platte (ohne System/Caches)
+tresorli source disable archiv            # vorübergehend nicht automatisch sichern
+tresorli source remove archiv             # entfernen (Stände in pCloud bleiben)
+tresorli start archiv                     # nur diese Quelle jetzt sichern
 ```
 
 - Externe Platten werden gesichert, wenn sie angesteckt sind; interne Quellen
@@ -136,14 +156,14 @@ Gilt je Quelle – mit `-s ID` wählen (ohne Angabe: die erste Quelle). Ohne
 Ordnerangabe öffnet sich ein **Finder-Dialog** (Mehrfachauswahl mit ⌘).
 
 ```bash
-ssd-backup include -s meinessd add   # nur bestimmte Ordner sichern
-ssd-backup include add Fotos "Projekte/2026"
-ssd-backup exclude add              # Ordner ausschließen
-ssd-backup exclude add "Filme/Rohmaterial" "*.tmp" "**/node_modules"
-ssd-backup include remove           # zeigt Liste zum Auswählen
-ssd-backup exclude remove "*.tmp"
-ssd-backup lists                    # beide Listen anzeigen
-ssd-backup edit                     # Einstellungen + Listen im Texteditor
+tresorli include -s meinessd add   # nur bestimmte Ordner sichern
+tresorli include add Fotos "Projekte/2026"
+tresorli exclude add              # Ordner ausschließen
+tresorli exclude add "Filme/Rohmaterial" "*.tmp" "**/node_modules"
+tresorli include remove           # zeigt Liste zum Auswählen
+tresorli exclude remove "*.tmp"
+tresorli lists                    # beide Listen anzeigen
+tresorli edit                     # Einstellungen + Listen im Texteditor
 ```
 
 Regeln:
@@ -154,7 +174,7 @@ Regeln:
 - Änderungen gelten ab dem nächsten Backup. Bereits gesicherte Daten werden
   nicht neu hochgeladen (Deduplizierung).
 
-Die Dateien liegen in `~/.config/ssd-backup/`: `settings.conf` und je Quelle
+Die Dateien liegen in `~/.config/tresorli/`: `settings.conf` und je Quelle
 `sources/<id>/source.conf`, `include.txt`, `exclude.txt`.
 
 ## Wann läuft das Backup?
@@ -164,16 +184,16 @@ Die Dateien liegen in `~/.config/ssd-backup/`: `settings.conf` und je Quelle
   fehlgeschlagene Backups (Internet weg, Mac im Ruhezustand) nachgeholt,
 - aber nach einem erfolgreichen Backup erst wieder nach 20 Stunden
   (`MIN_HOURS_BETWEEN`).
-- Sofort: `ssd-backup run --force`
+- Sofort: `tresorli run --force`
 
 Das ist die Standardeinstellung. Ändern lässt sie sich in der App unter
 Einstellungen → Zeitplan, oder im Terminal:
 ```bash
-ssd-backup schedule                                   # aktuellen Zeitplan anzeigen
-ssd-backup set SCHEDULE daily DAILY_TIME 03:00        # täglich um 3 Uhr
-ssd-backup set SCHEDULE interval INTERVAL_HOURS 6     # alle 6 Stunden
-ssd-backup set RUN_ON_MOUNT 0 MIN_HOURS_BETWEEN 12    # nicht beim Einstecken, max. alle 12 Std.
-ssd-backup schedule apply                             # Änderung aktivieren
+tresorli schedule                                   # aktuellen Zeitplan anzeigen
+tresorli set SCHEDULE daily DAILY_TIME 03:00        # täglich um 3 Uhr
+tresorli set SCHEDULE interval INTERVAL_HOURS 6     # alle 6 Stunden
+tresorli set RUN_ON_MOUNT 0 MIN_HOURS_BETWEEN 12    # nicht beim Einstecken, max. alle 12 Std.
+tresorli schedule apply                             # Änderung aktivieren
 ```
 
 Ein unterbrochenes Backup macht dort weiter, wo es aufgehört hat: Bereits
@@ -197,6 +217,25 @@ Aufbewahrt werden 7 tägliche, 4 wöchentliche, 12 monatliche und 3 jährliche
 Stände. Einmal pro Woche werden alte Daten endgültig entfernt, einmal im Monat
 wird eine 5-%-Stichprobe auf Integrität geprüft.
 
+## Verschlüsselung ein- oder ausschalten
+
+Unter **Einstellungen → Speicher & Stände → Backup verschlüsseln** (oder
+`tresorli encryption on|off`). Standard ist **an**.
+
+| | Verschlüsselt (an) | Unverschlüsselt (aus) |
+|---|---|---|
+| Werkzeug | restic | rclone |
+| In pCloud | `Backups/…` – nur mit Passwort lesbar | `Backups/Tresorli-Dateien/<Quelle>/…` – normale Dateien |
+| Frühere Stände | ein Stand pro Backup, Tagesordner beim Durchstöbern | Ordner `Versionen/<Datum>/` mit den an dem Tag ersetzten oder gelöschten Dateien |
+| Aufbewahrung | täglich/wöchentlich/monatlich/jährlich | Versionen `PLAIN_KEEP_DAYS` Tage (Standard 30) |
+| Platzbedarf | gering (keine Doppelten) | jede Datei einmal + Versionen |
+| Wer kann es lesen | nur du (Passwort) | jeder mit Zugang zu deinem pCloud-Konto |
+
+Beim Umschalten bleibt das jeweils andere Backup in pCloud bestehen; das neue
+beginnt mit einem vollständigen Upload. Zum ersten Einschalten der
+Verschlüsselung braucht es einmalig ein Passwort: `tresorli encryption on`
+im Terminal.
+
 ## Speicher auf pCloud
 
 Das Menü zeigt, wie groß das Backup ist und wie viel im pCloud-Konto noch frei
@@ -211,31 +250,31 @@ Backup zuerst alte Stände nach den Aufbewahrungsregeln. Reicht das nicht, hält
 es sauber an und meldet „Speicherlimit erreicht“. Bereits Hochgeladenes bleibt
 erhalten und wird beim nächsten Lauf weiterverwendet. Ab 90 % gibt es eine Warnung.
 
-**Stände löschen:** Auf derselben Seite stehen alle gesicherten Stände mit
+**Stände löschen:** Auf derselben Seite stehen alle gesicherten Stände (unverschlüsselt: die Versionen-Tage) mit
 Datum, Quelle und neu hochgeladener Datenmenge. Ausgewählte Stände lassen sich
 löschen, danach wird der Speicher freigegeben (`restic prune`, kann einige
 Minuten dauern). Während ein Backup läuft oder das Backup im Finder
 eingehängt ist, geht das nicht.
 
 ```bash
-ssd-backup storage              # Konto, Backup-Größe, Limit
-ssd-backup set MAX_REPO_GB 500  # Limit setzen (0 = aus)
-ssd-backup snapshots            # Stände mit ID
-ssd-backup delete 2fb18f40      # Stand löschen + Speicher freigeben
+tresorli storage              # Konto, Backup-Größe, Limit
+tresorli set MAX_REPO_GB 500  # Limit setzen (0 = aus)
+tresorli snapshots            # Stände mit ID
+tresorli delete 2fb18f40      # Stand löschen + Speicher freigeben
 ```
 
 ## Wiederherstellen & Weiteres
 
 | Was | Befehl |
 |---|---|
-| Alle Stände auflisten | `ssd-backup snapshots` |
-| Protokoll live ansehen | `ssd-backup log` |
-| Dateien eines Stands durchsuchen | `ssd-backup restic ls latest \| grep Urlaub` |
-| Ordner zurückholen | `ssd-backup restic restore latest --target ~/Desktop/restore --include "/Volumes/MeineSSD/Fotos/2025"` |
-| Alles auf eine neue Platte | `ssd-backup restic restore latest --target /Volumes/NeuePlatte` |
-| Backup wie ein Laufwerk durchstöbern* | `ssd-backup restic mount ~/restic-mount` |
-| Speicherverbrauch in pCloud | `ssd-backup storage` |
-| Stand löschen | `ssd-backup delete ID` |
+| Alle Stände auflisten | `tresorli snapshots` |
+| Protokoll live ansehen | `tresorli log` |
+| Dateien eines Stands durchsuchen | `tresorli restic ls latest \| grep Urlaub` |
+| Ordner zurückholen | `tresorli restic restore latest --target ~/Desktop/restore --include "/Volumes/MeineSSD/Fotos/2025"` |
+| Alles auf eine neue Platte | `tresorli restic restore latest --target /Volumes/NeuePlatte` |
+| Backup wie ein Laufwerk durchstöbern* | `tresorli restic mount ~/.tresorli-mount` |
+| Speicherverbrauch in pCloud | `tresorli storage` |
+| Stand löschen | `tresorli delete ID` |
 
 \* braucht macFUSE (`brew install --cask macfuse`).
 
@@ -244,10 +283,10 @@ ssd-backup delete 2fb18f40      # Stand löschen + Speicher freigeben
 ## Deinstallieren
 
 ```bash
-launchctl bootout gui/$(id -u)/com.user.ssd-backup
-rm ~/Library/LaunchAgents/com.user.ssd-backup.plist ~/bin/ssd-backup
+launchctl bootout gui/$(id -u)/com.user.tresorli
+rm ~/Library/LaunchAgents/com.user.tresorli.plist ~/bin/tresorli
 ```
-(Backup in pCloud, Passwort im Schlüsselbund und `~/.config/ssd-backup`
+(Backup in pCloud, Passwort im Schlüsselbund und `~/.config/tresorli`
 bleiben erhalten.)
 
 ## Entwicklung & Releases
@@ -261,6 +300,6 @@ Neue Version veröffentlichen (braucht `gh auth login`): zuerst im
 ./release.sh 1.2.0 --publish
 ```
 Das setzt die Versionsnummer, baut die App für beide Prozessoren, packt
-`ssd-backup-1.2.0.zip`, taggt `v1.2.0` und legt das GitHub-Release an. Der
+`tresorli-1.2.0.zip`, taggt `v1.2.0` und legt das GitHub-Release an. Der
 Changelog-Abschnitt wird zu den Release-Notizen.
 Ohne `--publish` landet das Paket nur in `dist/`.
